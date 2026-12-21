@@ -14,8 +14,8 @@ Keep this file in the project root and update it when the repository, release as
 ## Release
 
 - Tag: `v1.0.0`
-- Release: pending (created right after the first push)
-- Assets: `bonsai-gtd-adv-v1.0.0-full.bin`, `bonsai-gtd-adv-v1.0.0-app.bin`, `bootloader.bin`, `partition-table.bin`, `flash_args.txt`, `SHA256SUMS`, `bonsai-gtd-adv-1.0.0-src.tar.gz`
+- Release: <https://github.com/sipjjeo/bonsai-gtd-adv/releases/tag/v1.0.0> (Latest, release id `490673920`, tags `v1.0.0`, target `main`, created 2026-12-21)
+- Assets (7, all `uploaded`): `bonsai-gtd-adv-v1.0.0-full.bin`, `bonsai-gtd-adv-v1.0.0-app.bin`, `bootloader.bin`, `partition-table.bin`, `flash_args.txt`, `SHA256SUMS`, `bonsai-gtd-adv-1.0.0-src.tar.gz`
 
 ## Firmware identity (built & flashed to Cardputer ADV on COM8, 2026-12-20)
 
@@ -30,5 +30,5 @@ Keep this file in the project root and update it when the repository, release as
 - [x] Repo created public; `main` + tag `v1.0.0` pushed
 - [x] No secrets / local paths / build outputs committed (`.gitignore` excludes `build/`, `sdkconfig`, `managed_components/`, `firmware/`)
 - [x] LICENSE (MIT), README (emoji), THIRD_PARTY_NOTICES, docs/img UI redraws, docs/RELEASE_NOTES.md included
-- [ ] Release v1.0.0 published with all 7 assets
-- [ ] Re-downloaded all assets and verified SHA-256
+- [x] Release v1.0.0 published as Latest with all 7 assets (2026-12-21)
+- [x] Re-downloaded all 7 assets from GitHub and `sha256sum -c SHA256SUMS` passed for all 6 listed files (SHA256SUMS and flash_args.txt verified by content)
