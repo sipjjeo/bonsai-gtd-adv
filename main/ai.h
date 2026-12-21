@@ -18,6 +18,8 @@ bool ai_net_connected(void);
 std::string ai_net_ssid(void);
 /* "Wi-Fi ✓" / "Wi-Fi …" / "Wi-Fi -" for the top bar */
 std::string ai_net_status_text(void);
+/* Dotted IPv4 of the STA interface, or "" when not connected. */
+std::string ai_net_ip(void);
 
 enum AiState { AI_IDLE = 0, AI_BUSY = 1, AI_DONE = 2, AI_ERROR = 3 };
 

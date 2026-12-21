@@ -4,6 +4,8 @@
 #include "store.h"
 #include "dict.h"
 #include "ai.h"
+#include "kb.h"
+#include "kb_http.h"
 #include "theme.h"
 #include "util.h"
 
@@ -15,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <cstdio>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -35,8 +38,9 @@ LV_FONT_DECLARE(font_cn_14);
 static const char *TAG = "app";
 
 /* ============================== state ============================== */
-enum Screen { SC_LIST = 0, SC_DETAIL, SC_EDIT, SC_AI, SC_SETTINGS, SC_MENU, SC_AICFG, SC_INPUT, SC_ABOUT };
-enum InputKind { IN_NONE = 0, IN_WIFI_SSID, IN_WIFI_PASS, IN_AI_URL, IN_AI_MODEL, IN_AI_KEY };
+enum Screen { SC_LIST = 0, SC_DETAIL, SC_EDIT, SC_AI, SC_SETTINGS, SC_HOME, SC_AICFG, SC_INPUT, SC_ABOUT,
+              SC_KB, SC_KB_READ, SC_KB_EDIT, SC_KB_IMP };
+enum InputKind { IN_NONE = 0, IN_WIFI_SSID, IN_WIFI_PASS, IN_AI_URL, IN_AI_MODEL, IN_AI_KEY, IN_KB_TITLE };
 
 static Store store;
 static Ime ime;
@@ -72,8 +76,22 @@ static bool g_edit_text_mode = false;
 
 /* settings / menu / ai config */
 static int g_settings_sel = 0;
-static int g_menu_sel = 0;
+static int g_home_sel = 0; /* home hub card: 0 tasks, 1 knowledge, 2 AI */
 static int g_aicfg_sel = 0;
+
+/* knowledge base (Obsidian-style markdown notes on /data/kb) */
+static std::vector<KbDoc> g_kb_docs;
+static int g_kb_sel = 0, g_kb_top = 0;
+static std::string g_kb_cur;      /* vault-relative path of the open note */
+static std::string g_kb_raw;      /* raw markdown */
+static std::string g_kb_plain;    /* rendered plain text for the reader */
+static int g_kb_scroll = 0;
+static std::string g_kb_edit_buf;
+static lv_obj_t *g_kb_scroll_cont = NULL;
+static int g_kb_imp_seen = 0;
+static long long g_kb_imp_poll = 0;
+static long long g_kb_del_until = 0;
+static std::string g_kb_del_path;
 
 /* single-line input screen */
 static int g_input_kind = IN_NONE;
@@ -89,6 +107,17 @@ static bool g_ai_streaming = false;
 static lv_obj_t *g_ai_stream_label = NULL;
 static lv_obj_t *g_ai_scroll = NULL;
 static bool g_ai_blink_on = true;
+/* Blinking cursor is applied by only swapping the text of one label, instead of
+ * rebuilding the whole widget tree (which repainted the whole screen at 2 Hz). */
+static lv_obj_t *g_blink_label = NULL;
+static std::string g_blink_on_text, g_blink_off_text;
+static void blink_register(lv_obj_t *l, const std::string &on, const std::string &off) {
+    g_blink_label = l; g_blink_on_text = on; g_blink_off_text = off;
+}
+static void blink_apply() {
+    if (!g_blink_label) return;
+    lv_label_set_text(g_blink_label, (g_ai_blink_on ? g_blink_on_text : g_blink_off_text).c_str());
+}
 
 /* toast */
 static std::string g_toast;
@@ -96,6 +125,14 @@ static long long g_toast_until = 0;
 
 /* battery */
 static adc_oneshot_unit_handle_t s_adc = NULL;
+
+/* forward declarations (implemented in the actions section) */
+static bool kb_ctx_on();
+static void kb_reload();
+static void kb_open_list();
+static void kb_open_read(const std::string &rel);
+static void kb_open_edit(const std::string &rel);
+static void kb_save_edit();
 
 /* ============================== helpers ============================== */
 static int font_px() { return kFontPx[g_font_idx < 0 ? 0 : (g_font_idx > 3 ? 3 : g_font_idx)]; }
@@ -315,8 +352,13 @@ static void ime_bar(lv_obj_t *scr, int y) {
             label(scr, 230, y + 18, "›", cf, P->accent, 0, 0);
         }
     } else {
-        const char *hint = cn ? "空格 上屏 · 1–5 选词 · , . 翻页 · Esc 取消"
-                              : "Ctrl+Space 切换中文 · 输入字母组拼音";
+        const char *hint;
+        if (g_screen == SC_KB_EDIT)
+            hint = cn ? "空格上屏 · 1–5 选词 · ,. 翻页 · Enter 换行"
+                      : "Ctrl+Space 中文 · Enter 换行 · ` 保存返回";
+        else
+            hint = cn ? "空格上屏 · 1–5 选词 · ,. 翻页 · ` 取消"
+                      : "Ctrl+Space 切换中文 · 输入字母组拼音";
         lv_obj_t *l = label(scr, 6, y + 19, hint, &font_cn_10, P->mut, 230, 13);
         lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
     }
@@ -436,7 +478,7 @@ static void build_list(lv_obj_t *scr) {
         lv_obj_t *tl = label(scr, x, gy, it->title, fb, it->status == 3 ? P->mut : P->ink, tw, lh);
         lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_DOTS);
     }
-    footer_hint(scr, "Tab 视图 · Enter 详情 · N 新建 · Esc 菜单");
+    footer_hint(scr, "` 主页 · ;. 上下 · Enter 详情 · N 新建 · Tab 视图");
 }
 
 static void build_detail(lv_obj_t *scr) {
@@ -487,11 +529,11 @@ static void build_detail(lv_obj_t *scr) {
     if (pw > 0) box(scr, 40, 108, pw < 4 ? 4 : pw, 7, P->accent, 3);
     label(scr, 176, 105, std::to_string(it->progress) + "%", &font_cn_10, P->ink, 50, 13);
 
-    footer_hint(scr, "F/X 字段 · Z/C 调整 · Enter 编辑 · Esc 返回");
+    footer_hint(scr, "` 返回 · ;. 选字段 · ,/ 调整 · E 编辑");
 }
 
 static void build_edit(lv_obj_t *scr) {
-    topbar(scr, g_edit_new ? "新建任务" : "编辑任务", "Esc 保存", P->accent);
+    topbar(scr, g_edit_new ? "新建任务" : "编辑任务", "` 保存", P->accent);
     const lv_font_t *fb = font_body();
     int px = font_px();
 
@@ -506,14 +548,13 @@ static void build_edit(lv_obj_t *scr) {
         int ly = y + (19 - 13) / 2;
         label(scr, 8, ly, name, &font_cn_10, P->mut, 34, 13);
         int vw = 186;
-        std::string shown = value;
-        std::string cursor;
-        if (editing && g_ai_blink_on) cursor = "▌";
         int w = 0;
-        std::string tail = tail_fit(shown + cursor, fb, px, vw, &w);
-        lv_obj_t *l = label(scr, 44, y + (19 - fb->line_height) / 2, tail.empty() ? " " : tail, fb, value.empty() && !editing ? P->mut : P->ink, vw, fb->line_height);
+        std::string tail_off = tail_fit(value, fb, px, vw, &w);
+        std::string tail_on = editing ? tail_fit(value + "▌", fb, px, vw, &w) : tail_off;
+        std::string init = editing ? (g_ai_blink_on ? tail_on : tail_off) : tail_off;
+        lv_obj_t *l = label(scr, 44, y + (19 - fb->line_height) / 2, init.empty() ? " " : init, fb, value.empty() && !editing ? P->mut : P->ink, vw, fb->line_height);
         if (value.empty() && !editing) lv_label_set_text(l, idx == 1 ? "（无备注）" : "（空）");
-        (void)l;
+        if (editing) blink_register(l, tail_on.empty() ? "▌" : tail_on, tail_off.empty() ? " " : tail_off);
         if (idx == 1) {
             /* thin separator */
             box(scr, 8, y + 18, 224, 1, P->line);
@@ -532,14 +573,14 @@ static void build_edit(lv_obj_t *scr) {
     /* help line */
     std::string help;
     if (g_edit_field == 0 || g_edit_field == 1) {
-        help = g_edit_text_mode ? "Enter 完成 · Esc 退出 · Ctrl+Space 中/英"
+        help = g_edit_text_mode ? "Enter 完成 · ` 退出 · Tab 中/英"
                                 : "Enter 输入文字（支持拼音，空格上屏）";
     } else if (g_edit_field == 2) {
-        help = "Z/C 切换类型：待办 / 任务 / 项目 / 备注";
+        help = ",/ 切换类型：待办 / 任务 / 项目 / 备注";
     } else if (g_edit_field == 3) {
-        help = "Z/C 切换优先级：无 / 高 / 中 / 低";
+        help = ",/ 切换优先级：无 / 高 / 中 / 低";
     } else {
-        help = "Z/C 到期日 -/+ 一天（" + std::string(g_edit.due.empty() ? "无" : g_edit.due) + "）· 当天再减清除";
+        help = ",/ 到期日 -/+ 一天（" + std::string(g_edit.due.empty() ? "无" : g_edit.due) + "）· 当天再减清除";
     }
     lv_obj_t *hl = label(scr, 6, 83, help, &font_cn_10, P->mut, 230, 15);
     lv_label_set_long_mode(hl, LV_LABEL_LONG_MODE_DOTS);
@@ -549,51 +590,236 @@ static void build_edit(lv_obj_t *scr) {
 
 static void build_settings(lv_obj_t *scr) {
     topbar(scr, "设置", "Enter 编辑", P->accent);
-    int f = font_body()->line_height <= 15 ? 11 : 11;
-    (void)f;
-    const lv_font_t *vf = &font_cn_11;
-    static const char *names[6] = {"主题", "明暗", "字号", "输入法", "Wi-Fi", "AI API Key"};
-    std::string darkv = g_dark_mode == THEME_MODE_AUTO ? "自动（随时段）" : g_dark_mode == THEME_MODE_LIGHT ? "浅色" : "深色";
+    static const char *names[7] = {"主题", "明暗", "字号", "输入法", "Wi-Fi", "AI API", "知识库"};
+    std::string darkv = g_dark_mode == THEME_MODE_AUTO ? "自动（时段）" : g_dark_mode == THEME_MODE_LIGHT ? "浅色" : "深色";
     std::string ssid = store.getSetting("wifi_ssid", "");
-    std::string wifi_v = ssid.empty() ? "未配置" : ssid + (ai_net_connected() ? " ✓" : " …");
+    std::string wifi_v = ssid.empty() ? "未配置 ›" : ssid + (ai_net_connected() ? " ✓" : " …");
     std::string akey = store.getSetting("ai_key", "");
     std::string aiv = akey.empty() ? "未配置 ›" : "已设置 •••• ›";
-    std::string vals[6] = {
+    int en = kb_enabled_count();
+    std::string kbv = std::string(kb_ctx_on() ? "开" : "关") + " · " + std::to_string(en) + " 篇 ›";
+    std::string vals[7] = {
         std::string(theme_name(g_theme)) + " " + std::to_string(g_theme + 1) + "/5 ›",
         darkv + " ›",
         std::string(kFontNames[clamp_int(g_font_idx, 0, 3)]) + " ›",
-        std::string(ime.mode == Ime::EN ? "英文" : "拼音") + " / 英文 + 拼音 ›",
-        wifi_v + " ›",
+        std::string(ime.mode == Ime::EN ? "英文 / 拼音" : "拼音 / 英文") + " ›",
+        wifi_v,
         aiv,
+        kbv,
     };
-    for (int i = 0; i < 6; i++) {
-        int y = 21 + i * 16;
+    for (int i = 0; i < 7; i++) {
+        int y = 21 + i * 14;
         bool sel = (i == g_settings_sel);
         if (sel) {
-            box(scr, 0, y, 240, 16, P->tint);
-            box(scr, 0, y, 2, 16, P->accent);
+            box(scr, 0, y, 240, 14, P->tint);
+            box(scr, 0, y, 2, 14, P->accent);
         }
-        label(scr, 8, y + 2, names[i], &font_cn_11, P->ink, 70, 13);
-        lv_obj_t *v = label(scr, 80, y + 2, vals[i], &font_cn_10, sel ? P->ink : P->mut, 156, 13);
+        label(scr, 8, y + 1, names[i], &font_cn_10, sel ? P->ink : P->ink, 64, 13);
+        lv_obj_t *v = label(scr, 72, y + 1, vals[i], &font_cn_10, sel ? P->ink : P->mut, 160, 13);
         lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(v, LV_LABEL_LONG_MODE_DOTS);
     }
-    footer_hint(scr, "F/X 选择 · Z/C 调整 · Enter 编辑 · Esc 返回");
+    footer_hint(scr, "` 返回 · ;. 选 · ,/ 调 · Enter 切");
 }
 
-static void build_menu(lv_obj_t *scr) {
-    topbar(scr, "菜单", NULL, 0);
-    static const char *items[4] = {"AI 助手", "设置", "新建任务", "关于 Bonsai GTD"};
-    for (int i = 0; i < 4; i++) {
-        int y = 24 + i * 21;
-        bool sel = (i == g_menu_sel);
-        if (sel) {
-            box(scr, 0, y, 240, 20, P->tint);
-            box(scr, 0, y, 2, 20, P->accent);
-        }
-        label(scr, 14, y + 3, items[i], &font_cn_12, sel ? P->ink : P->mut, 216, 15);
+static std::string human_bytes(int b) {
+    char buf[16];
+    if (b >= 1024) { snprintf(buf, sizeof buf, "%.1fK", b / 1024.0); return buf; }
+    snprintf(buf, sizeof buf, "%dB", b);
+    return buf;
+}
+
+static void build_home(lv_obj_t *scr) {
+    kb_reload();
+    topbar(scr, "Bonsai GTD", net_bar_text().c_str(), P->mut);
+
+    int open_n = 0, doing_n = 0, done_n = 0;
+    for (auto &it : store.items) {
+        if (it.status == 3) done_n++;
+        else { open_n++; if (it.status == 1) doing_n++; }
     }
-    footer_hint(scr, "F/X 选择 · Enter 确定 · Esc 返回");
+    int kb_total = (int)g_kb_docs.size();
+    int kb_en = 0;
+    for (auto &d : g_kb_docs) if (d.enabled) kb_en++;
+    bool kb_on = kb_ctx_on();
+
+    static const char *titles[3] = {"○ 任务", "■ 知识", "● AI"};
+    int cx[3] = {6, 84, 162};
+    for (int i = 0; i < 3; i++) {
+        int x = cx[i], y = 27, w = 72, h = 50;
+        bool sel = (g_home_sel == i);
+        lv_obj_t *c = box(scr, x, y, w, h, sel ? P->tint : P->bg2, 6);
+        lv_obj_set_style_border_width(c, sel ? 2 : 1, 0);
+        lv_obj_set_style_border_color(c, lv_color_hex(sel ? P->accent : P->line), 0);
+        label(scr, x + 6, y + 5, titles[i], &font_cn_10, sel ? P->accent : P->mut, 64, 13);
+        std::string big, sub;
+        if (i == 0) { big = std::to_string(open_n); sub = "条未完成"; }
+        else if (i == 1) {
+            big = std::to_string(kb_total);
+            sub = kb_total ? (std::to_string(kb_en) + " 篇启用") : "点此导入";
+        } else {
+            big = kb_on ? "KB 开" : "KB 关";
+            sub = kb_en ? (std::to_string(kb_en) + " 篇可查") : "暂无笔记";
+        }
+        lv_obj_t *bl = label(scr, x + 6, y + 19, big, &font_cn_14, P->ink, 62, 18);
+        lv_label_set_long_mode(bl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_t *sl = label(scr, x + 6, y + 36, sub, &font_cn_10, P->mut, 62, 13);
+        lv_label_set_long_mode(sl, LV_LABEL_LONG_MODE_DOTS);
+    }
+
+    std::string l1, l2;
+    if (g_home_sel == 0) {
+        l1 = "待办 " + std::to_string(open_n) + " · 进行中 " + std::to_string(doing_n) + " · 已完成 " + std::to_string(done_n);
+        l2 = "Enter 进入大纲（T） · N 新建任务";
+    } else if (g_home_sel == 1) {
+        l1 = "Obsidian 笔记 " + std::to_string(kb_total) + " 篇 · 启用 " + std::to_string(kb_en);
+        l2 = "Enter 进入（K） · I 导入 · AI 自动检索";
+    } else {
+        l1 = std::string("知识库上下文：") + (kb_on ? "开" : "关") + " · 挂载 " + std::to_string(kb_en) + " 篇";
+        l2 = "Enter 问 AI（A） · Ctrl+K 开关知识库";
+    }
+    lv_obj_t *a = label(scr, 8, 84, l1, &font_cn_11, P->ink, 226, 14);
+    lv_label_set_long_mode(a, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_t *b = label(scr, 8, 101, l2, &font_cn_10, P->mut, 226, 13);
+    lv_label_set_long_mode(b, LV_LABEL_LONG_MODE_DOTS);
+    footer_hint(scr, ",/ 选择 · Enter 进入 · N 新建 · S 设置 · H 关于");
+}
+
+/* ------------------------------ knowledge base screens ------------------------------ */
+static void build_kb_list(lv_obj_t *scr) {
+    int n = (int)g_kb_docs.size();
+    std::string title = "知识库 · " + std::to_string(n);
+    topbar(scr, title.c_str(), "I 导入", P->accent);
+    const lv_font_t *fb = font_body();
+    int lh = fb->line_height;
+    if (n == 0) {
+        label(scr, 12, 34, "知识库还是空的", &font_cn_12, P->ink, 216, 16);
+        lv_obj_t *l2 = label(scr, 12, 56, "按 I 导入 Obsidian 库：\n浏览器（Wi-Fi）或 USB 串口脚本\n也可以按 N 新建一篇笔记", &font_cn_10, P->mut, 216, 50);
+        lv_label_set_long_mode(l2, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_line_space(l2, 2, 0);
+    }
+    if (g_kb_sel >= n) g_kb_sel = n > 0 ? n - 1 : 0;
+    if (g_kb_sel < 0) g_kb_sel = 0;
+    if (g_kb_sel < g_kb_top) g_kb_top = g_kb_sel;
+    if (g_kb_sel >= g_kb_top + 5) g_kb_top = g_kb_sel - 4;
+    if (g_kb_top < 0) g_kb_top = 0;
+    for (int i = 0; i < 5; i++) {
+        int idx = g_kb_top + i;
+        if (idx < 0 || idx >= n) break;
+        const KbDoc &d = g_kb_docs[idx];
+        int y = 21 + i * 18;
+        bool sel = (idx == g_kb_sel);
+        if (sel) {
+            box(scr, 0, y, 240, 18, P->tint);
+            box(scr, 0, y, 2, 18, P->accent);
+        }
+        label(scr, 7, y + (18 - 13) / 2 + 1, d.enabled ? "●" : "○", &font_cn_10, d.enabled ? P->accent : P->line2, 12, 13);
+        lv_obj_t *tl = label(scr, 20, y + (18 - lh) / 2, d.title, fb, d.enabled ? P->ink : P->mut, 148, lh);
+        lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_DOTS);
+        std::string meta = d.folder.empty() ? human_bytes(d.bytes) : d.folder;
+        lv_obj_t *ml = label(scr, 170, y + (18 - 13) / 2 + 1, meta, &font_cn_10, P->mut, 64, 13);
+        lv_obj_set_style_text_align(ml, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_long_mode(ml, LV_LABEL_LONG_MODE_DOTS);
+    }
+    footer_hint(scr, "` 返回 · Enter 读 · E 改 · T 启停 · I 导入");
+}
+
+static void build_kb_read(lv_obj_t *scr) {
+    std::string title = md_title(g_kb_raw, g_kb_cur);
+    bool en = kb_is_enabled(g_kb_cur);
+    std::string tl = std::string("‹ ") + title;
+    topbar(scr, tl.c_str(), en ? "E 编辑" : "已停用", en ? P->accent : P->warn);
+
+    g_kb_scroll_cont = NULL;
+    lv_obj_t *cont = lv_obj_create(scr);
+    lv_obj_remove_style_all(cont);
+    lv_obj_set_pos(cont, 0, 21);
+    lv_obj_set_size(cont, 240, 98);
+    lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_left(cont, 8, 0);
+    lv_obj_set_style_pad_right(cont, 8, 0);
+    lv_obj_set_style_pad_top(cont, 4, 0);
+    lv_obj_set_style_pad_bottom(cont, 8, 0);
+    lv_obj_add_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scroll_dir(cont, LV_DIR_VER);
+
+    /* path + divider + plain text */
+    static const char *divider = "────────────";
+    std::string body = g_kb_cur + "\n" + divider + "\n" + (g_kb_plain.empty() ? "（空笔记，按 E 编辑）" : g_kb_plain);
+    lv_obj_t *l = lv_label_create(cont);
+    lv_label_set_text(l, body.c_str());
+    lv_obj_set_style_text_font(l, &font_cn_11, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(P->ink), 0);
+    lv_obj_set_width(l, 224);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_line_space(l, 2, 0);
+    lv_obj_update_layout(cont);
+    int max_scroll = lv_obj_get_scroll_bottom(cont) + lv_obj_get_scroll_y(cont);
+    if (g_kb_scroll > max_scroll) g_kb_scroll = max_scroll;
+    if (g_kb_scroll < 0) g_kb_scroll = 0;
+    lv_obj_scroll_to_y(cont, g_kb_scroll, LV_ANIM_OFF);
+    g_kb_scroll_cont = cont;
+    int pct = max_scroll > 0 ? (g_kb_scroll * 100 / max_scroll) : 100;
+    char hint[80];
+    snprintf(hint, sizeof hint, "` 返回 · ;. 滚动 · E 改 · T 启停 · %d%%", pct);
+    footer_hint(scr, hint);
+}
+
+static void build_kb_edit(lv_obj_t *scr) {
+    topbar(scr, "编辑笔记", "` 保存", P->accent);
+    g_kb_scroll_cont = NULL;
+    lv_obj_t *cont = lv_obj_create(scr);
+    lv_obj_remove_style_all(cont);
+    lv_obj_set_pos(cont, 0, 21);
+    lv_obj_set_size(cont, 240, 79);
+    lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_left(cont, 8, 0);
+    lv_obj_set_style_pad_right(cont, 8, 0);
+    lv_obj_set_style_pad_top(cont, 3, 0);
+    lv_obj_set_style_pad_bottom(cont, 4, 0);
+    lv_obj_add_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scroll_dir(cont, LV_DIR_VER);
+
+    std::string on = g_kb_edit_buf + "▌";
+    lv_obj_t *l = lv_label_create(cont);
+    lv_label_set_text(l, (g_ai_blink_on ? on : g_kb_edit_buf).c_str());
+    lv_obj_set_style_text_font(l, &font_cn_11, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(P->ink), 0);
+    lv_obj_set_width(l, 224);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_line_space(l, 2, 0);
+    lv_obj_update_layout(cont);
+    int bottom = lv_obj_get_scroll_y(cont) + lv_obj_get_scroll_bottom(cont);
+    lv_obj_scroll_to_y(cont, bottom, LV_ANIM_OFF);
+    g_kb_scroll_cont = cont;
+    blink_register(l, on, g_kb_edit_buf + " ");
+    ime_bar(scr, 100);
+}
+
+static void build_kb_imp(lv_obj_t *scr) {
+    topbar(scr, "导入 Obsidian 库", "` 返回", P->mut);
+    bool net = ai_net_connected();
+    std::string ip = ai_net_ip();
+    if (net && !ip.empty()) {
+        label(scr, 8, 24, "同一 Wi-Fi 下，电脑浏览器打开：", &font_cn_10, P->mut, 224, 13);
+        std::string url = "http://" + ip + ":8080";
+        label(scr, 8, 38, url.c_str(), &font_cn_12, P->accent, 224, 16);
+        label(scr, 8, 58, "选 Obsidian 库文件夹或 .md 文件上传，", &font_cn_10, P->ink, 224, 13);
+        label(scr, 8, 71, "自动跳过 .obsidian 等隐藏目录。", &font_cn_10, P->ink, 224, 13);
+        int up = kb_http_uploaded();
+        std::string st = "已上传 " + std::to_string(up) + " 篇 · 知识库共 " + std::to_string((int)g_kb_docs.size()) + " 篇";
+        label(scr, 8, 86, st.c_str(), &font_cn_11, up > 0 ? P->accent : P->mut, 224, 14);
+    } else {
+        label(scr, 8, 30, "Wi-Fi 未连接，网页导入不可用。", &font_cn_11, P->warn, 224, 14);
+        label(scr, 8, 50, "请先到 设置 → Wi-Fi 配置并连接，", &font_cn_10, P->mut, 224, 13);
+        label(scr, 8, 66, "或直接用下方 USB 串口方式导入。", &font_cn_10, P->mut, 224, 13);
+    }
+    box(scr, 0, 100, 240, 19, P->bg2);
+    lv_obj_t *u = label(scr, 6, 103, "USB: python tools/kb_import.py COM6 <库目录>", &font_cn_10, P->mut, 230, 13);
+    lv_label_set_long_mode(u, LV_LABEL_LONG_MODE_DOTS);
+    footer_hint(scr, "` 返回 · 上传完成自动刷新知识库");
 }
 
 static void build_aicfg(lv_obj_t *scr) {
@@ -615,7 +841,7 @@ static void build_aicfg(lv_obj_t *scr) {
         lv_label_set_long_mode(v, LV_LABEL_LONG_MODE_DOTS);
     }
     label(scr, 8, 100, "留空 Key 时仍可配置本地/无鉴权服务", &font_cn_10, P->mut, 224, 14);
-    footer_hint(scr, "F/X 选择 · Enter 编辑 · Esc 返回");
+    footer_hint(scr, "` 返回 · ;. 选择 · Enter 编辑");
 }
 
 static void build_input(lv_obj_t *scr) {
@@ -630,9 +856,11 @@ static void build_input(lv_obj_t *scr) {
     } else {
         shown = g_input_buf;
     }
-    if (g_ai_blink_on) shown += "▌";
-    std::string tail = tail_fit(shown, &font_cn_12, 12, 216);
-    label(scr, 12, 36, tail.empty() ? "▌" : tail, &font_cn_12, P->ink, 216, 15);
+    std::string tail_off = tail_fit(shown, &font_cn_12, 12, 216);
+    std::string tail_on = tail_fit(shown + "▌", &font_cn_12, 12, 216);
+    std::string init = g_ai_blink_on ? tail_on : tail_off;
+    lv_obj_t *fl = label(scr, 12, 36, init.empty() ? " " : init, &font_cn_12, P->ink, 216, 15);
+    blink_register(fl, tail_on.empty() ? "▌" : tail_on, tail_off.empty() ? " " : tail_off);
 
     std::string hint;
     switch (g_input_kind) {
@@ -645,7 +873,7 @@ static void build_input(lv_obj_t *scr) {
     }
     lv_obj_t *hl = label(scr, 6, 66, hint, &font_cn_10, P->mut, 228, 13);
     lv_label_set_long_mode(hl, LV_LABEL_LONG_MODE_DOTS);
-    label(scr, 6, 86, "Ctrl+Space 中/英 · Enter 保存 · Esc 取消", &font_cn_10, P->mut, 228, 13);
+    label(scr, 6, 86, "` 取消 · Tab 中/英 · Enter 保存", &font_cn_10, P->mut, 228, 13);
     ime_bar(scr, 100);
 }
 
@@ -654,9 +882,12 @@ static void build_ai(lv_obj_t *scr) {
     bool busy = (ai_state() == AI_BUSY) || g_ai_streaming;
     /* top bar */
     if (busy) {
-        topbar(scr, "AI 助手", g_ai_blink_on ? "● 流式中 · Esc 取消" : "  流式中 · Esc 取消", P->accent);
+        topbar(scr, "AI 助手", "● 流式中 · ` 取消", P->accent);
     } else {
-        topbar(scr, "AI 助手", "Enter 发送", P->mut);
+        int en = 0;
+        for (auto &d : g_kb_docs) if (d.enabled) en++;
+        std::string kb = kb_ctx_on() ? (en > 0 ? ("KB " + std::to_string(en) + "篇") : "KB 空") : "KB 关";
+        topbar(scr, "AI 助手", kb.c_str(), (kb_ctx_on() && en > 0) ? P->accent : P->mut);
     }
 
     int chat_h = cn ? 45 : 80;
@@ -676,7 +907,12 @@ static void build_ai(lv_obj_t *scr) {
 
     const lv_font_t *cf = &font_cn_11;
     if (g_ai_msgs.empty() && !busy && g_ai_draft.empty()) {
-        lv_obj_t *l = label(cont, 4, 18, "问点什么？\n例如：帮我把本周任务排个优先级", cf, P->mut, 228, 40);
+        int en = 0;
+        for (auto &d : g_kb_docs) if (d.enabled) en++;
+        std::string tip = (kb_ctx_on() && en > 0)
+            ? ("问点什么？\n已挂知识库 " + std::to_string(en) + " 篇，会按问题引用相关笔记")
+            : std::string("问点什么？\n例如：帮我把本周任务排个优先级");
+        lv_obj_t *l = label(cont, 4, 18, tip, cf, P->mut, 228, 40);
         lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_width(l, 224);
@@ -704,18 +940,20 @@ static void build_ai(lv_obj_t *scr) {
     lv_obj_t *ib = box(scr, 4, input_y + 1, 232, 17, P->bg2, 4);
     (void)ib;
     if (busy) {
-        label(scr, 10, input_y + 2, "AI 正在回答，Esc 取消…", &font_cn_11, P->mut, 220, 14);
+        label(scr, 10, input_y + 2, "AI 正在回答，` 取消…", &font_cn_11, P->mut, 220, 14);
     } else if (g_ai_draft.empty()) {
         label(scr, 10, input_y + 2, "> 继续追问…", &font_cn_11, P->mut, 220, 14);
     } else {
-        std::string tail = tail_fit("> " + g_ai_draft + (g_ai_blink_on ? "▌" : ""), &font_cn_11, 11, 222);
-        label(scr, 10, input_y + 2, tail, &font_cn_11, P->ink, 222, 14);
+        std::string tail_off = tail_fit("> " + g_ai_draft, &font_cn_11, 11, 222);
+        std::string tail_on = tail_fit("> " + g_ai_draft + "▌", &font_cn_11, 11, 222);
+        lv_obj_t *dl = label(scr, 10, input_y + 2, g_ai_blink_on ? tail_on : tail_off, &font_cn_11, P->ink, 222, 14);
+        blink_register(dl, tail_on, tail_off);
     }
 
     if (cn) {
         ime_bar(scr, input_y + 20);
     } else {
-        footer_hint(scr, "Enter 发送 · F/X 滚动 · Esc 返回");
+        footer_hint(scr, "` 返回 · Enter 发送 · Ctrl+K KB");
     }
 }
 
@@ -724,15 +962,15 @@ static void build_about(lv_obj_t *scr) {
     const char *lines =
         "Bonsai GTD · Cardputer ADV 原生版\n"
         "ESP32-S3FN8 · 8MB Flash · 512KB SRAM\n"
-        "1.14\" 240×135 · 5 主题 × 明暗\n"
-        "精简拼音词库（GB2312 一级字 + 常用词）\n"
-        "单文件 JSON 存储，掉电前自动保存\n\n"
-        "键位：Fn+` = Esc · Fn+;/. = 上/下\n"
-        "Fn+,// = 左/右 · Fn+BS = Del";
-    lv_obj_t *l = label(scr, 8, 25, lines, &font_cn_10, P->ink, 224, 90);
+        "主页：,/ 选 · Enter 进 · N 新建 · S 设置\n"
+        "任务：;. 上下 · Enter 详情 · Tab 视图 · E 改\n"
+        "知识：Enter 读 · E 改 · T 启停 · I 导入 · D 删\n"
+        "AI：Enter 发送 · Ctrl+K 知识库开关\n"
+        "` Esc/返回 · BS 返回 · D×2 删除任务";
+    lv_obj_t *l = label(scr, 8, 23, lines, &font_cn_10, P->ink, 226, 94);
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_line_space(l, 2, 0);
-    footer_hint(scr, "Esc 返回");
+    lv_obj_set_style_text_line_space(l, 1, 0);
+    footer_hint(scr, "` 返回主页");
 }
 
 static void rebuild_ui() {
@@ -742,16 +980,24 @@ static void rebuild_ui() {
     lv_obj_set_style_bg_color(g_scr, lv_color_hex(P->bg), 0);
     g_ai_stream_label = NULL;
     g_ai_scroll = NULL;
+    g_kb_scroll_cont = NULL;
+    g_blink_label = NULL;
+    g_blink_on_text.clear();
+    g_blink_off_text.clear();
     switch (g_screen) {
     case SC_LIST: build_list(g_scr); break;
     case SC_DETAIL: build_detail(g_scr); break;
     case SC_EDIT: build_edit(g_scr); break;
     case SC_AI: build_ai(g_scr); break;
     case SC_SETTINGS: build_settings(g_scr); break;
-    case SC_MENU: build_menu(g_scr); break;
+    case SC_HOME: build_home(g_scr); break;
     case SC_AICFG: build_aicfg(g_scr); break;
     case SC_INPUT: build_input(g_scr); break;
     case SC_ABOUT: build_about(g_scr); break;
+    case SC_KB: build_kb_list(g_scr); break;
+    case SC_KB_READ: build_kb_read(g_scr); break;
+    case SC_KB_EDIT: build_kb_edit(g_scr); break;
+    case SC_KB_IMP: build_kb_imp(g_scr); break;
     default: build_list(g_scr); break;
     }
 }
@@ -954,24 +1200,6 @@ static void detail_adjust(int dir) {
     rebuild_ui();
 }
 
-static void list_move_item(int dir) {
-    if (g_sel < 0 || g_sel >= (int)g_rows.size()) return;
-    long long id = g_rows[g_sel].id;
-    Item *it = store.findItem(id);
-    if (!it) return;
-    auto sibs = store.childIds(it->parent);
-    int idx = -1;
-    for (int i = 0; i < (int)sibs.size(); i++) if (sibs[i] == id) { idx = i; break; }
-    if (idx < 0) return;
-    int j = idx + dir;
-    if (j < 0 || j >= (int)sibs.size()) return;
-    store.swapPos(id, sibs[j]);
-    int ni = row_index_of(id);
-    if (ni >= 0) g_sel = ni;
-    store.save();
-    rebuild_ui();
-}
-
 /* ============================== settings actions ============================== */
 static void open_input(int kind, int return_screen) {
     g_input_kind = kind;
@@ -1000,6 +1228,10 @@ static void open_input(int kind, int return_screen) {
         g_input_title = "API Key";
         g_input_buf = store.getSetting("ai_key", "");
         g_input_secret = true;
+        break;
+    case IN_KB_TITLE:
+        g_input_title = "新建笔记标题";
+        g_input_buf = "";
         break;
     default: break;
     }
@@ -1036,6 +1268,16 @@ static void commit_input() {
     case IN_AI_KEY:
         store.setSetting("ai_key", g_input_buf);
         break;
+    case IN_KB_TITLE: {
+        std::string rel = kb_new_note(v);
+        if (rel.empty()) { toast("新建失败：知识库空间不足"); return; }
+        kb_reload();
+        g_kb_sel = 0;
+        for (int i = 0; i < (int)g_kb_docs.size(); i++) if (g_kb_docs[i].path == rel) { g_kb_sel = i; break; }
+        toast("已新建笔记");
+        kb_open_edit(rel);
+        return;
+    }
     default: break;
     }
     store.save();
@@ -1063,6 +1305,11 @@ static void settings_adjust(int dir) {
         store.setSetting("ime_mode", ime.mode == Ime::EN ? "en" : "py");
         toast(ime.mode == Ime::EN ? "输入法：英文" : "输入法：拼音");
         break;
+    case 6:
+        store.setSetting("kb_ctx", kb_ctx_on() ? "0" : "1");
+        store.save();
+        toast(kb_ctx_on() ? "AI 知识库上下文：开" : "AI 知识库上下文：关");
+        break;
     default: return;
     }
     store.save();
@@ -1074,12 +1321,92 @@ static void settings_enter() {
     case 0: case 1: case 2: case 3: settings_adjust(+1); break;
     case 4: open_input(IN_WIFI_SSID, SC_SETTINGS); break;
     case 5: g_aicfg_sel = 0; g_screen = SC_AICFG; rebuild_ui(); break;
+    case 6:
+        store.setSetting("kb_ctx", kb_ctx_on() ? "0" : "1");
+        store.save();
+        toast(kb_ctx_on() ? "AI 知识库上下文：开" : "AI 知识库上下文：关");
+        rebuild_ui();
+        break;
     default: break;
     }
 }
 
+/* ============================== knowledge base actions ============================== */
+static bool kb_ctx_on() { return store.getSetting("kb_ctx", "1") == "1"; }
+
+static void kb_reload() {
+    g_kb_docs = kb_list();
+    int n = (int)g_kb_docs.size();
+    if (g_kb_sel >= n) g_kb_sel = n > 0 ? n - 1 : 0;
+    if (g_kb_sel < 0) g_kb_sel = 0;
+    if (g_kb_top > g_kb_sel) g_kb_top = g_kb_sel;
+}
+
+static void kb_open_list() {
+    kb_reload();
+    g_screen = SC_KB;
+    rebuild_ui();
+}
+
+static void kb_open_read(const std::string &rel) {
+    g_kb_cur = rel;
+    g_kb_raw.clear();
+    g_kb_plain.clear();
+    if (!kb_read(rel, g_kb_raw)) { toast("读取失败"); return; }
+    g_kb_plain = md_plain(g_kb_raw);
+    g_kb_scroll = 0;
+    g_screen = SC_KB_READ;
+    rebuild_ui();
+}
+
+static void kb_open_edit(const std::string &rel) {
+    g_kb_cur = rel;
+    if (!kb_read(rel, g_kb_raw)) { toast("读取失败"); return; }
+    if (g_kb_raw.size() > KB_MAX_EDIT) {
+        toast("笔记超过 8KB，设备上暂不支持编辑");
+        return;
+    }
+    g_kb_edit_buf = g_kb_raw;
+    ime.clear();
+    g_screen = SC_KB_EDIT;
+    rebuild_ui();
+}
+
+static void kb_save_edit() {
+    ime.clear();
+    std::string err;
+    if (kb_write(g_kb_cur, g_kb_edit_buf, &err)) {
+        g_kb_raw = g_kb_edit_buf;
+        g_kb_plain = md_plain(g_kb_raw);
+        g_kb_scroll = 0;
+        kb_reload();
+        toast("已保存");
+        g_screen = SC_KB_READ;
+    } else {
+        toast(("保存失败：" + err).c_str());
+        g_screen = SC_KB_READ;
+    }
+    rebuild_ui();
+}
+
+static bool kb_delete_confirm(const std::string &rel) {
+    long long t = now_ms();
+    if (rel == g_kb_del_path && t <= g_kb_del_until) {
+        g_kb_del_path.clear();
+        bool ok = kb_delete(rel);
+        if (ok) { kb_reload(); toast("已删除笔记"); }
+        else toast("删除失败");
+        return ok;
+    }
+    g_kb_del_path = rel;
+    g_kb_del_until = t + 2500;
+    toast("再按一次 D 确认删除笔记");
+    return false;
+}
+
 /* ============================== AI actions ============================== */
 static void ai_enter_screen() {
+    kb_reload();
     g_screen = SC_AI;
     g_ai_msgs = store.loadChat(6);
     g_ai_draft.clear();
@@ -1108,7 +1435,8 @@ static void ai_send() {
             }
         }
     }
-    store.addChat("user", g_ai_draft);
+    std::string question = g_ai_draft;
+    store.addChat("user", question);
     store.save();
     /* keep UI messages = last 6 incl. new user msg */
     g_ai_msgs = store.loadChat(6);
@@ -1116,20 +1444,50 @@ static void ai_send() {
     for (auto &m : g_ai_msgs) {
         if (m.role == "user" || m.role == "assistant") history.push_back({m.role, m.content});
     }
+
+    /* ---- knowledge base retrieval (Obsidian notes) ---- */
+    std::string kb_note;
+    std::string kb_ctx;
+    if (kb_ctx_on()) {
+        std::vector<std::string> kb_used;
+        bool kb_found = false;
+        kb_ctx = kb_build_context(question, 3000, &kb_used, &kb_found);
+        if (!kb_ctx.empty()) {
+            if (kb_found) {
+                kb_note = "知识库：引用 " + std::to_string(kb_used.size()) + " 篇（";
+                for (size_t i = 0; i < kb_used.size(); i++) kb_note += (i ? " / " : "") + kb_used[i];
+                kb_note += "）";
+            } else {
+                kb_note = "知识库：未命中相关片段，仅附上目录";
+            }
+        }
+    }
     std::string summary = store.gtdSummary();
-    if (summary.size() > 1800) summary = summary.substr(0, 1800);
+    if (!kb_ctx.empty()) {
+        if (summary.size() > 900) summary = u8_sub(summary, 0, u8prev(summary, 900));
+    } else if (summary.size() > 1800) {
+        summary = u8_sub(summary, 0, u8prev(summary, 1800));
+    }
+    std::string sys_prompt = summary + kb_ctx;
+
     AiConfig cfg;
     cfg.base_url = store.getSetting("ai_url", "https://api.minimaxi.com/v1");
     cfg.model = store.getSetting("ai_model", "MiniMax-Text-01");
     cfg.api_key = store.getSetting("ai_key", "");
     g_ai_draft.clear();
     ime.clear();
+    if (!kb_note.empty()) {
+        ChatMsg nm;
+        nm.role = "sys";
+        nm.content = kb_note;
+        g_ai_msgs.push_back(nm);
+    }
     ChatMsg am;
     am.role = "assistant";
     am.content = "";
     g_ai_msgs.push_back(am);
     g_ai_streaming = true;
-    if (!ai_chat_start(cfg, summary, history)) {
+    if (!ai_chat_start(cfg, sys_prompt, history)) {
         g_ai_streaming = false;
         g_ai_msgs.pop_back();
         ChatMsg em;
@@ -1145,7 +1503,7 @@ static void ai_leave() {
     if (ai_state() == AI_BUSY) ai_cancel();
     g_ai_streaming = false;
     ime.clear();
-    g_screen = SC_LIST;
+    g_screen = SC_HOME;
     rebuild_ui();
 }
 
@@ -1156,6 +1514,33 @@ static bool cmd_key(const KeyEvent &ev, char c) {
     return ev.sym == (uint16_t)c || ev.sym == (uint16_t)(c - 'a' + 'A');
 }
 
+/* ---------- Direct keys on Cardputer ADV (no Fn combos needed) ----------
+ *   `            top-left key printed "esc"  : Esc / 返回 / 取消 (also while typing)
+ *   ; , . /      the four keys printed with orange arrows: ↑ ← ↓ → (not while typing)
+ *   Enter        confirm / open / edit / save / send
+ *   Backspace    menus: back one level (on list: open menu); typing: delete char
+ *   N new task · E edit · D delete (press D twice within 2.5 s) · H help/about
+ *   Space fold/unfold · Tab switch view (list) or 中/英 toggle (typing)
+ * Fn combos still work as a fallback; nothing requires Fn.
+ */
+static long long g_del_arm_id = -1;
+static long long g_del_arm_until = 0;
+
+static bool delete_with_confirm(long long id) {
+    long long t = now_ms();
+    if (id >= 0 && g_del_arm_id == id && t <= g_del_arm_until) {
+        g_del_arm_id = -1;
+        store.deleteItemRecursive(id);
+        store.save();
+        toast("已删除");
+        return true;
+    }
+    g_del_arm_id = id;
+    g_del_arm_until = t + 2500;
+    toast("再按一次 D 确认删除");
+    return false;
+}
+
 static void app_handle_key(KeyEvent ev) {
     ESP_LOGI(TAG, "key sym=0x%x mods=0x%x screen=%d", (unsigned)ev.sym, (unsigned)ev.mods, g_screen);
     /* global Ctrl+Space: toggle English / Pinyin */
@@ -1163,23 +1548,47 @@ static void app_handle_key(KeyEvent ev) {
         ime.toggleEn();
         store.setSetting("ime_mode", ime.mode == Ime::EN ? "en" : "py");
         toast(ime.mode == Ime::EN ? "输入法：英文" : "输入法：拼音");
-        if (g_screen == SC_EDIT && g_edit_text_mode) {
-            /* stay editing */
-        }
         rebuild_ui();
         return;
+    }
+
+    /* Ctrl+K: toggle knowledge-base context for AI (any screen) */
+    if ((ev.mods & KMOD_CTRL) && (ev.sym == 'k' || ev.sym == 'K')) {
+        store.setSetting("kb_ctx", kb_ctx_on() ? "0" : "1");
+        store.save();
+        toast(kb_ctx_on() ? "AI 知识库上下文：开" : "AI 知识库上下文：关");
+        rebuild_ui();
+        return;
+    }
+
+    /* direct-key translation (ADV only, no Fn) */
+    if (ev.sym == '`') ev.sym = K_ESC; /* the key printed "esc" */
+    bool typing = (g_screen == SC_INPUT) || (g_screen == SC_AI) ||
+                  (g_screen == SC_EDIT && g_edit_text_mode) || (g_screen == SC_KB_EDIT);
+    if (typing && ev.sym == K_TAB) {
+        ime.toggleEn();
+        store.setSetting("ime_mode", ime.mode == Ime::EN ? "en" : "py");
+        toast(ime.mode == Ime::EN ? "输入法：英文" : "输入法：拼音");
+        rebuild_ui();
+        return;
+    }
+    if (!typing) {
+        if (ev.sym == ';') ev.sym = K_UP;
+        else if (ev.sym == '.') ev.sym = K_DOWN;
+        else if (ev.sym == ',') ev.sym = K_LEFT;
+        else if (ev.sym == '/') ev.sym = K_RIGHT;
     }
 
     switch (g_screen) {
     case SC_LIST: {
         int n = (int)g_rows.size();
-        if (cmd_key(ev, 'f') || ev.sym == K_UP) { if (g_sel > 0) g_sel--; rebuild_ui(); }
-        else if (cmd_key(ev, 'x') || ev.sym == K_DOWN) { if (g_sel < n - 1) g_sel++; rebuild_ui(); }
+        if (ev.sym == K_UP) { if (g_sel > 0) g_sel--; rebuild_ui(); }
+        else if (ev.sym == K_DOWN) { if (g_sel < n - 1) g_sel++; rebuild_ui(); }
         else if (ev.sym == K_LEFT) {
-            if (g_sel < n) { Item *it = store.findItem(g_rows[g_sel].id); if (it && g_rows[g_sel].has_children) { it->folded = 1; store.markDirty(); build_rows(); } }
+            if (g_sel < n) { Item *it = store.findItem(g_rows[g_sel].id); if (it && g_rows[g_sel].has_children) { it->folded = 1; store.markDirty(); } }
             rebuild_ui();
         } else if (ev.sym == K_RIGHT) {
-            if (g_sel < n) { Item *it = store.findItem(g_rows[g_sel].id); if (it && g_rows[g_sel].has_children) { it->folded = 0; store.markDirty(); build_rows(); } }
+            if (g_sel < n) { Item *it = store.findItem(g_rows[g_sel].id); if (it && g_rows[g_sel].has_children) { it->folded = 0; store.markDirty(); } }
             rebuild_ui();
         } else if (ev.sym == K_TAB) {
             if (!store.views.empty()) {
@@ -1194,35 +1603,42 @@ static void app_handle_key(KeyEvent ev) {
             open_edit(0, true);
         } else if (cmd_key(ev, 'e')) {
             if (g_sel < n) open_edit(g_rows[g_sel].id, false);
-        } else if (cmd_key(ev, 'z')) {
-            list_move_item(-1);
-        } else if (cmd_key(ev, 'c')) {
-            list_move_item(+1);
-        } else if (ev.sym == K_ESC) {
-            g_menu_sel = 0; g_screen = SC_MENU; rebuild_ui();
-        } else if (ev.sym == K_DEL || ev.sym == K_BS || ev.sym == ' ') {
-            if (ev.sym == K_DEL && g_sel < n) {
+        } else if (cmd_key(ev, 'd')) {
+            if (g_sel < n) {
+                delete_with_confirm(g_rows[g_sel].id);
+                if (g_sel >= (int)g_rows.size() && g_sel > 0) g_sel--;
+                rebuild_ui();
+            }
+        } else if (ev.sym == K_BS || ev.sym == K_ESC || cmd_key(ev, 'm')) {
+            g_home_sel = 0; g_screen = SC_HOME; rebuild_ui();
+        } else if (ev.sym == K_DEL) {
+            if (g_sel < n) {
                 store.deleteItemRecursive(g_rows[g_sel].id);
                 store.save();
                 toast("已删除");
                 rebuild_ui();
-            } else if (ev.sym == ' ' && g_sel < n) {
+            }
+        } else if (ev.sym == ' ') {
+            if (g_sel < n) {
                 Item *it = store.findItem(g_rows[g_sel].id);
                 if (it && g_rows[g_sel].has_children) { it->folded = !it->folded; store.markDirty(); rebuild_ui(); }
             }
-        } else if (ev.sym == '?' || cmd_key(ev, 'h')) {
+        } else if (cmd_key(ev, 'h')) {
             g_screen = SC_ABOUT; rebuild_ui();
         }
         break;
     }
     case SC_DETAIL: {
-        if (cmd_key(ev, 'f') || ev.sym == K_UP) { g_detail_field = (g_detail_field + 4) % 5; rebuild_ui(); }
-        else if (cmd_key(ev, 'x') || ev.sym == K_DOWN) { g_detail_field = (g_detail_field + 1) % 5; rebuild_ui(); }
-        else if (ev.sym == K_LEFT || cmd_key(ev, 'z')) detail_adjust(-1);
-        else if (ev.sym == K_RIGHT || cmd_key(ev, 'c') || ev.sym == ' ') detail_adjust(+1);
+        if (ev.sym == K_UP) { g_detail_field = (g_detail_field + 4) % 5; rebuild_ui(); }
+        else if (ev.sym == K_DOWN) { g_detail_field = (g_detail_field + 1) % 5; rebuild_ui(); }
+        else if (ev.sym == K_LEFT) detail_adjust(-1);
+        else if (ev.sym == K_RIGHT || ev.sym == ' ') detail_adjust(+1);
         else if (ev.sym == K_ENTER || cmd_key(ev, 'e')) open_edit(g_detail_id, false);
-        else if (ev.sym == K_ESC) { g_screen = SC_LIST; rebuild_ui(); }
-        else if (ev.sym == K_DEL) {
+        else if (ev.sym == K_ESC || ev.sym == K_BS) { g_screen = SC_LIST; rebuild_ui(); }
+        else if (cmd_key(ev, 'd')) {
+            if (delete_with_confirm(g_detail_id)) g_screen = SC_LIST;
+            rebuild_ui();
+        } else if (ev.sym == K_DEL) {
             store.deleteItemRecursive(g_detail_id);
             store.save();
             toast("已删除");
@@ -1241,11 +1657,11 @@ static void app_handle_key(KeyEvent ev) {
             rebuild_ui();
             return;
         }
-        if (cmd_key(ev, 'f') || ev.sym == K_UP) { g_edit_field = (g_edit_field + 4) % 5; rebuild_ui(); }
-        else if (cmd_key(ev, 'x') || ev.sym == K_DOWN) { g_edit_field = (g_edit_field + 1) % 5; rebuild_ui(); }
-        else if (cmd_key(ev, 'z') || ev.sym == K_LEFT) {
+        if (ev.sym == K_UP) { g_edit_field = (g_edit_field + 4) % 5; rebuild_ui(); }
+        else if (ev.sym == K_DOWN) { g_edit_field = (g_edit_field + 1) % 5; rebuild_ui(); }
+        else if (ev.sym == K_LEFT) {
             if (g_edit_field >= 2) { cycle_field(g_edit, g_edit_field, -1); rebuild_ui(); }
-        } else if (cmd_key(ev, 'c') || ev.sym == K_RIGHT || ev.sym == ' ') {
+        } else if (ev.sym == K_RIGHT || ev.sym == ' ') {
             if (g_edit_field >= 2) { cycle_field(g_edit, g_edit_field, +1); rebuild_ui(); }
         } else if (ev.sym == K_ENTER) {
             if (g_edit_field <= 1) {
@@ -1256,7 +1672,7 @@ static void app_handle_key(KeyEvent ev) {
                 cycle_field(g_edit, g_edit_field, +1);
                 rebuild_ui();
             }
-        } else if (ev.sym == K_ESC) {
+        } else if (ev.sym == K_ESC || ev.sym == K_BS) {
             save_edit_and_back();
         }
         break;
@@ -1270,8 +1686,11 @@ static void app_handle_key(KeyEvent ev) {
             break;
         }
         if (busy) break;
-        if (cmd_key(ev, 'f')) { if (g_ai_scroll) lv_obj_scroll_by(g_ai_scroll, 0, -22, LV_ANIM_OFF); goto done; }
-        if (cmd_key(ev, 'x')) { if (g_ai_scroll) lv_obj_scroll_by(g_ai_scroll, 0, 22, LV_ANIM_OFF); goto done; }
+        /* scroll history with ; / . only while the draft is empty, so typing keeps working */
+        if (g_ai_draft.empty() && ime.code.empty() && (ev.sym == ';' || ev.sym == '.')) {
+            if (g_ai_scroll) lv_obj_scroll_by(g_ai_scroll, 0, ev.sym == ';' ? -22 : 22, LV_ANIM_OFF);
+            break;
+        }
         {
             int r = text_key(ev, g_ai_draft, 330);
             if (r == 2) { if (!g_ai_draft.empty()) { g_ai_draft.clear(); rebuild_ui(); } else ai_leave(); }
@@ -1281,36 +1700,117 @@ static void app_handle_key(KeyEvent ev) {
         break;
     }
     case SC_SETTINGS: {
-        if (cmd_key(ev, 'f') || ev.sym == K_UP) { g_settings_sel = (g_settings_sel + 5) % 6; rebuild_ui(); }
-        else if (cmd_key(ev, 'x') || ev.sym == K_DOWN) { g_settings_sel = (g_settings_sel + 1) % 6; rebuild_ui(); }
-        else if (cmd_key(ev, 'z') || ev.sym == K_LEFT) settings_adjust(-1);
-        else if (cmd_key(ev, 'c') || ev.sym == K_RIGHT) settings_adjust(+1);
+        if (ev.sym == K_UP) { g_settings_sel = (g_settings_sel + 6) % 7; rebuild_ui(); }
+        else if (ev.sym == K_DOWN) { g_settings_sel = (g_settings_sel + 1) % 7; rebuild_ui(); }
+        else if (ev.sym == K_LEFT) settings_adjust(-1);
+        else if (ev.sym == K_RIGHT) settings_adjust(+1);
         else if (ev.sym == K_ENTER || ev.sym == ' ') settings_enter();
-        else if (ev.sym == K_ESC) { g_screen = SC_MENU; rebuild_ui(); }
+        else if (ev.sym == K_ESC || ev.sym == K_BS) { g_screen = SC_HOME; rebuild_ui(); }
         break;
     }
-    case SC_MENU: {
-        if (cmd_key(ev, 'f') || ev.sym == K_UP) { g_menu_sel = (g_menu_sel + 3) % 4; rebuild_ui(); }
-        else if (cmd_key(ev, 'x') || ev.sym == K_DOWN) { g_menu_sel = (g_menu_sel + 1) % 4; rebuild_ui(); }
-        else if (ev.sym == K_ESC) { g_screen = SC_LIST; rebuild_ui(); }
+    case SC_HOME: {
+        if (ev.sym == K_LEFT || ev.sym == K_UP) { g_home_sel = (g_home_sel + 2) % 3; rebuild_ui(); }
+        else if (ev.sym == K_RIGHT || ev.sym == K_DOWN) { g_home_sel = (g_home_sel + 1) % 3; rebuild_ui(); }
         else if (ev.sym == K_ENTER || ev.sym == ' ') {
-            switch (g_menu_sel) {
-            case 0: ai_enter_screen(); break;
-            case 1: g_settings_sel = 0; g_screen = SC_SETTINGS; rebuild_ui(); break;
-            case 2: g_sel = -1; open_edit(0, true); break;
-            case 3: g_screen = SC_ABOUT; rebuild_ui(); break;
+            if (g_home_sel == 0) { g_screen = SC_LIST; rebuild_ui(); }
+            else if (g_home_sel == 1) kb_open_list();
+            else ai_enter_screen();
+        } else if (cmd_key(ev, 't')) { g_screen = SC_LIST; rebuild_ui(); }
+        else if (cmd_key(ev, 'k')) kb_open_list();
+        else if (cmd_key(ev, 'a')) ai_enter_screen();
+        else if (cmd_key(ev, 'n')) { g_sel = -1; open_edit(0, true); }
+        else if (cmd_key(ev, 's')) { g_settings_sel = 0; g_screen = SC_SETTINGS; rebuild_ui(); }
+        else if (cmd_key(ev, 'h')) { g_screen = SC_ABOUT; rebuild_ui(); }
+        break;
+    }
+    case SC_KB: {
+        int n = (int)g_kb_docs.size();
+        if (ev.sym == K_UP) { if (g_kb_sel > 0) g_kb_sel--; rebuild_ui(); }
+        else if (ev.sym == K_DOWN) { if (g_kb_sel < n - 1) g_kb_sel++; rebuild_ui(); }
+        else if (ev.sym == K_ENTER) {
+            if (g_kb_sel < n) kb_open_read(g_kb_docs[g_kb_sel].path);
+        } else if (cmd_key(ev, 'e')) {
+            if (g_kb_sel < n) kb_open_edit(g_kb_docs[g_kb_sel].path);
+        } else if (cmd_key(ev, 't')) {
+            if (g_kb_sel < n) {
+                bool en = !g_kb_docs[g_kb_sel].enabled;
+                if (kb_set_enabled(g_kb_docs[g_kb_sel].path, en)) {
+                    g_kb_docs[g_kb_sel].enabled = en;
+                    toast(en ? "已启用，可被 AI 检索" : "已停用，不进入 AI 上下文");
+                }
+                rebuild_ui();
             }
+        } else if (cmd_key(ev, 'd')) {
+            if (g_kb_sel < n) {
+                kb_delete_confirm(g_kb_docs[g_kb_sel].path);
+                g_kb_sel = clamp_int(g_kb_sel, 0, std::max(0, (int)g_kb_docs.size() - 1));
+                rebuild_ui();
+            }
+        } else if (cmd_key(ev, 'i')) {
+            g_kb_imp_seen = kb_http_uploaded();
+            g_screen = SC_KB_IMP;
+            rebuild_ui();
+        } else if (cmd_key(ev, 'n')) {
+            open_input(IN_KB_TITLE, SC_KB);
+        } else if (ev.sym == K_ESC || ev.sym == K_BS) {
+            g_screen = SC_HOME; g_home_sel = 1; rebuild_ui();
+        }
+        break;
+    }
+    case SC_KB_READ: {
+        if (ev.sym == K_UP) { g_kb_scroll -= 36; if (g_kb_scroll < 0) g_kb_scroll = 0; rebuild_ui(); }
+        else if (ev.sym == K_DOWN) { g_kb_scroll += 36; rebuild_ui(); }
+        else if (ev.sym == K_LEFT) { g_kb_scroll -= 78; if (g_kb_scroll < 0) g_kb_scroll = 0; rebuild_ui(); }
+        else if (ev.sym == K_RIGHT) { g_kb_scroll += 78; rebuild_ui(); }
+        else if (ev.sym == K_ENTER || cmd_key(ev, 'e')) kb_open_edit(g_kb_cur);
+        else if (cmd_key(ev, 't')) {
+            bool en = !kb_is_enabled(g_kb_cur);
+            if (kb_set_enabled(g_kb_cur, en)) {
+                kb_reload();
+                toast(en ? "已启用，可被 AI 检索" : "已停用，不进入 AI 上下文");
+                rebuild_ui();
+            }
+        } else if (cmd_key(ev, 'd')) {
+            if (kb_delete_confirm(g_kb_cur)) {
+                g_screen = SC_KB;
+                rebuild_ui();
+            }
+        } else if (ev.sym == K_ESC || ev.sym == K_BS) {
+            kb_reload();
+            g_screen = SC_KB;
+            rebuild_ui();
+        }
+        break;
+    }
+    case SC_KB_EDIT: {
+        int r = text_key(ev, g_kb_edit_buf, KB_MAX_EDIT);
+        if (r == 2) {
+            kb_save_edit();
+        } else if (r == 3) {
+            if (g_kb_edit_buf.size() + 1 > KB_MAX_EDIT) toast("已达 8KB 编辑上限");
+            else g_kb_edit_buf += "\n";
+            rebuild_ui();
+        } else {
+            rebuild_ui();
+        }
+        break;
+    }
+    case SC_KB_IMP: {
+        if (ev.sym == K_ESC || ev.sym == K_BS) {
+            kb_reload();
+            g_screen = SC_KB;
+            rebuild_ui();
         }
         break;
     }
     case SC_AICFG: {
-        if (cmd_key(ev, 'f') || ev.sym == K_UP) { g_aicfg_sel = (g_aicfg_sel + 2) % 3; rebuild_ui(); }
-        else if (cmd_key(ev, 'x') || ev.sym == K_DOWN) { g_aicfg_sel = (g_aicfg_sel + 1) % 3; rebuild_ui(); }
+        if (ev.sym == K_UP) { g_aicfg_sel = (g_aicfg_sel + 2) % 3; rebuild_ui(); }
+        else if (ev.sym == K_DOWN) { g_aicfg_sel = (g_aicfg_sel + 1) % 3; rebuild_ui(); }
         else if (ev.sym == K_ENTER || ev.sym == ' ') {
             if (g_aicfg_sel == 0) open_input(IN_AI_URL, SC_AICFG);
             else if (g_aicfg_sel == 1) open_input(IN_AI_MODEL, SC_AICFG);
             else open_input(IN_AI_KEY, SC_AICFG);
-        } else if (ev.sym == K_ESC) { g_screen = SC_SETTINGS; rebuild_ui(); }
+        } else if (ev.sym == K_ESC || ev.sym == K_BS) { g_screen = SC_SETTINGS; rebuild_ui(); }
         break;
     }
     case SC_INPUT: {
@@ -1329,19 +1829,18 @@ static void app_handle_key(KeyEvent ev) {
         break;
     }
     case SC_ABOUT: {
-        if (ev.sym == K_ESC || ev.sym == K_ENTER) { g_screen = SC_MENU; rebuild_ui(); }
+        if (ev.sym == K_ESC || ev.sym == K_ENTER || ev.sym == K_BS) { g_screen = SC_HOME; rebuild_ui(); }
         break;
     }
     default: break;
     }
-    return;
-done:
-    return;
 }
 
 /* ============================== LVGL display glue ============================== */
-static uint8_t s_buf1[240 * 20 * 2] __attribute__((aligned(4)));
-static uint8_t s_buf2[240 * 20 * 2] __attribute__((aligned(4)));
+/* One full-screen buffer: each LVGL refresh is pushed to the panel as a single
+ * GRAM window update instead of a series of 20-line strips, so no tearing /
+ * strip flicker while scrolling or animating. */
+static uint8_t s_fb[240 * 135 * 2] __attribute__((aligned(4)));
 static lv_display_t *s_lv_disp = NULL;
 
 static void flush_done_cb(void) {
@@ -1402,15 +1901,99 @@ static void diag_send_shot(void) {
     s_shot = NULL;
 }
 
+/* --- serial KB upload: "kbput <bytes> <vault-rel-path>\n" + handshake + raw bytes --- */
+static FILE *s_put_fp = NULL;
+static long s_put_rem = 0, s_put_total = 0;
+static std::string s_put_rel, s_put_tmp;
+
+static void kb_serial_recv(void) {
+    uint8_t buf[512];
+    bool ok = true;
+    long long deadline = now_ms() + 8000;
+    while (s_put_rem > 0) {
+        uint32_t n = usb_serial_jtag_ll_read_rxfifo(buf, (uint32_t)std::min<long>((long)sizeof buf, s_put_rem));
+        if (n > 0) {
+            if (fwrite(buf, 1, n, s_put_fp) != n) { ok = false; break; }
+            s_put_rem -= (long)n;
+            deadline = now_ms() + 8000;
+            continue;
+        }
+        if (now_ms() > deadline) { ok = false; break; }
+        vTaskDelay(1);
+    }
+    fclose(s_put_fp);
+    s_put_fp = NULL;
+    std::string full = kb_root() + "/" + s_put_rel;
+    if (ok && s_put_rem == 0) {
+        remove(full.c_str());
+        if (rename(s_put_tmp.c_str(), full.c_str()) != 0) ok = false;
+    }
+    if (ok) {
+        printf("#KBOK %ld %s\n", s_put_total, s_put_rel.c_str());
+    } else {
+        remove(s_put_tmp.c_str());
+        printf("#KBERR recv_failed %s\n", s_put_rel.c_str());
+    }
+    fflush(stdout);
+}
+
+static void kb_serial_put_cmd(const char *args) {
+    long size = 0; int off = 0;
+    if (sscanf(args, "%ld %n", &size, &off) != 1 || size <= 0 || size > KB_MAX_FILE) {
+        printf("#KBERR bad_size\n"); fflush(stdout); return;
+    }
+    std::string rel = kb_norm_rel(std::string(args + off));
+    if (!kb_rel_ok(rel)) { printf("#KBERR bad_path\n"); fflush(stdout); return; }
+    std::string full = kb_root() + "/" + rel;
+    size_t oldsz = 0;
+    FILE *of = fopen(full.c_str(), "rb");
+    if (of) { fseek(of, 0, SEEK_END); long e = ftell(of); if (e > 0) oldsz = (size_t)e; fclose(of); }
+    if (kb_total_bytes() - oldsz + (size_t)size > KB_MAX_TOTAL) {
+        printf("#KBERR storage_full\n"); fflush(stdout); return;
+    }
+    size_t sl = full.rfind('/');
+    if (sl != std::string::npos) mkdir_p(full.substr(0, sl));
+    s_put_tmp = full + ".kbtmp";
+    s_put_fp = fopen(s_put_tmp.c_str(), "wb");
+    if (!s_put_fp) { printf("#KBERR open_failed\n"); fflush(stdout); return; }
+    s_put_rel = rel;
+    s_put_total = size;
+    s_put_rem = size;
+    printf("#KBRDY %ld %s\n", size, rel.c_str());
+    fflush(stdout);
+    kb_serial_recv();
+}
+
 static void diag_command(const char *cmd) {
     if (strcmp(cmd, "shot") == 0) {
         diag_send_shot();
     } else if (strcmp(cmd, "state") == 0) {
-        ESP_LOGI(TAG, "diag: screen=%d sel=%d top=%d detail_field=%d edit_field=%d edit_text=%d settings_sel=%d menu_sel=%d aicfg_sel=%d input_kind=%d",
+        ESP_LOGI(TAG, "diag: screen=%d sel=%d top=%d detail_field=%d edit_field=%d edit_text=%d settings_sel=%d home_sel=%d aicfg_sel=%d input_kind=%d kb_sel=%d kb_docs=%d",
                  g_screen, g_sel, g_top, g_detail_field, g_edit_field, (int)g_edit_text_mode,
-                 g_settings_sel, g_menu_sel, g_aicfg_sel, g_input_kind);
+                 g_settings_sel, g_home_sel, g_aicfg_sel, g_input_kind, g_kb_sel, (int)g_kb_docs.size());
     } else if (strcmp(cmd, "rebuild") == 0) {
         rebuild_ui();
+    } else if (strcmp(cmd, "kbdinfo") == 0) {
+        kbd_dump_info();
+    } else if (strcmp(cmd, "i2cscan") == 0) {
+        kbd_i2c_scan();
+    } else if (strcmp(cmd, "kblist") == 0) {
+        auto docs = kb_list();
+        printf("#KBSTART %d\n", (int)docs.size());
+        for (auto &d : docs) printf("#KB %d %d %s | %s\n", (int)d.enabled, d.bytes, d.path.c_str(), d.title.c_str());
+        printf("#KBEND\n");
+        fflush(stdout);
+    } else if (strncmp(cmd, "kbquery ", 8) == 0) {
+        std::vector<std::string> used;
+        bool found = false;
+        std::string ctx = kb_build_context(cmd + 8, 3000, &used, &found);
+        printf("#KBQ found=%d bytes=%d used=%d\n", (int)found, (int)ctx.size(), (int)used.size());
+        for (auto &t : used) printf("#KBU %s\n", t.c_str());
+        std::string one = replace_all(ctx, "\n", " | ");
+        printf("#KBC %s\n", one.substr(0, 1200).c_str());
+        fflush(stdout);
+    } else if (strncmp(cmd, "kbput ", 6) == 0) {
+        kb_serial_put_cmd(cmd + 6);
     } else if (strncmp(cmd, "k ", 2) == 0) {
         unsigned long sym = 0, mods = 0;
         if (sscanf(cmd + 2, "%li %li", (long *)&sym, (long *)&mods) >= 1) {
@@ -1421,9 +2004,9 @@ static void diag_command(const char *cmd) {
 }
 
 static void diag_poll(void) {
-    static char s_cmd_line[64];
+    static char s_cmd_line[256];
     static int s_cmd_len = 0;
-    uint8_t buf[32];
+    uint8_t buf[64];
     uint32_t n;
     while ((n = usb_serial_jtag_ll_read_rxfifo(buf, sizeof buf)) > 0) {
         for (uint32_t i = 0; i < n; i++) {
@@ -1480,7 +2063,7 @@ void app_init(void) {
     lv_tick_set_cb(tick_cb);
     lv_display_t *disp = lv_display_create(240, 135);
     lv_display_set_flush_cb(disp, lv_flush_cb);
-    lv_display_set_buffers(disp, s_buf1, s_buf2, sizeof(s_buf1), LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_buffers(disp, s_fb, NULL, sizeof(s_fb), LV_DISPLAY_RENDER_MODE_PARTIAL);
 
     /* storage + settings */
     store.open("/data");
@@ -1499,7 +2082,9 @@ void app_init(void) {
     ai_net_init();
     ai_net_set_creds(store.getSetting("wifi_ssid", ""), store.getSetting("wifi_pass", ""));
 
-    g_screen = SC_LIST;
+    kb_reload();
+    g_screen = SC_HOME;
+    g_home_sel = 0;
     g_sel = 0; g_top = 0;
     rebuild_ui();
 
@@ -1509,8 +2094,9 @@ void app_init(void) {
         bool ok = ime.pinyin.lookup("zhengli", cands, 3);
         ESP_LOGI(TAG, "selftest: dict=%s lookup(zhengli)=%s first=%s", ime_ok ? "ok" : "FAIL", ok ? "ok" : "FAIL",
                  cands.empty() ? "-" : cands[0].c_str());
-        ESP_LOGI(TAG, "selftest: items=%u views=%u chat=%u heap_free=%lu heap_min=%lu",
+        ESP_LOGI(TAG, "selftest: items=%u views=%u chat=%u kb=%u heap_free=%lu heap_min=%lu",
                  (unsigned)store.items.size(), (unsigned)store.views.size(), (unsigned)store.chat.size(),
+                 (unsigned)g_kb_docs.size(),
                  (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size());
         if (store.getSetting("seeded_adv", "0") == "0") {
             store.setSetting("seeded_adv", "1");
@@ -1533,6 +2119,26 @@ void app_loop_once(void) {
     while (kbd_next(&ev)) app_handle_key(ev);
 
     ai_net_poll();
+
+    /* knowledge-base import server lives only while the import screen is open */
+    if (g_screen == SC_KB_IMP) {
+        static long long last_http_try = 0;
+        if (!kb_http_running() && ai_net_connected() && !ai_net_ip().empty() && t - last_http_try > 1500) {
+            last_http_try = t;
+            kb_http_start(8080);
+        }
+        if (t - g_kb_imp_poll > 600) {
+            g_kb_imp_poll = t;
+            int up = kb_http_uploaded();
+            if (up != g_kb_imp_seen) {
+                g_kb_imp_seen = up;
+                kb_reload();
+                rebuild_ui();
+            }
+        }
+    } else if (kb_http_running()) {
+        kb_http_stop();
+    }
 
     /* AI streaming + blink */
     int st = ai_state();
@@ -1569,14 +2175,8 @@ void app_loop_once(void) {
     if (t - last_blink >= 450) {
         last_blink = t;
         g_ai_blink_on = !g_ai_blink_on;
-        if (g_screen == SC_EDIT && g_edit_text_mode) rebuild_ui();
-        else if (g_screen == SC_INPUT) rebuild_ui();
-        else if (g_screen == SC_AI) {
-            if (g_ai_streaming && (!g_ai_stream_label)) rebuild_ui();
-            else if (g_ai_streaming) update_stream_label();
-            else if (!g_ai_draft.empty()) rebuild_ui();
-            else if (ai_state() == AI_BUSY) rebuild_ui();
-        }
+        if (g_screen == SC_AI && g_ai_streaming && g_ai_stream_label) update_stream_label();
+        else if (g_blink_label) blink_apply();
     }
 
     /* toast expiry: rebuild footer */
@@ -1587,7 +2187,7 @@ void app_loop_once(void) {
 
     /* network state changes in settings screen (wifi … → ✓) */
     bool net = ai_net_connected();
-    if (net != last_net && g_screen == SC_SETTINGS) {
+    if (net != last_net && (g_screen == SC_SETTINGS || g_screen == SC_KB_IMP || g_screen == SC_HOME)) {
         last_net = net;
         rebuild_ui();
     }

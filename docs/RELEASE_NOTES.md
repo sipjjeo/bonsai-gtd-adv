@@ -1,3 +1,27 @@
+# 🌳📟 Bonsai GTD for Cardputer ADV — v1.1.0 知识库版（待发布 / Unreleased）
+
+> 📚 **盆景树长出一颗知识脑袋！** 这一版把 Obsidian 库整棵搬进 240×135 小屏：Wi-Fi 网页拖库、USB 串口喂库、设备上读/改/启停/删/新建，AI 问答先查笔记再开口，句末还得乖乖写「（来源：笔记标题）」。
+
+## ✨ v1.1.0 新增 / 改动
+
+- 📚 **Obsidian 知识库**（`/data/kb/`）：保留嵌套目录与相对路径（≤5 层、300 篇、单篇 ≤48KB、总量 ≤1.6MB），只收 `.md/.markdown/.txt`，跳过 `.obsidian`/`.trash` 等隐藏目录与附件；停用清单 `/data/kb_disabled.txt`。
+- 🌐 **Wi-Fi 网页导入**：知识库列表按 `I` 进入导入页，同一 Wi-Fi 下浏览器打开 `http://<设备IP>:8080`，选整个库文件夹（`webkitdirectory`）或多选笔记逐个上传，页面显示进度；设备端流式写 `.kbtmp` 后原子改名，自动刷新篇数。仅导入页停留期间开启 8080 服务。
+- 🔌 **USB 串口导入**：`python tools/kb_import.py COM6 <库目录>`（另支持 `--list` / `--query "问题"` / `--dry-run`），走 `kbput <bytes> <relpath>` → `#KBRDY` → 原始字节 → `#KBOK` 协议。
+- 📖 **设备端管理**：列表 / 阅读（自动滚动 + 百分比）/ 编辑（拼音输入、末尾追加、退格、`Enter` 换行、`` ` `` 保存）/ 导入四屏；列表 `T` 启停、`D` 连按两次删除、`N` 新建笔记。
+- 🧠 **Markdown → 纯文本渲染**：去 frontmatter（`title:` 做标题优先）、`#` 标题、`- [ ]`→`□`、`- [x]`→`■`、`[[a|b]]`→`b`、`[[a#b]]`→`a b`、`![[图]]`→`[图:x]`、`[t](url)`→`t (url)`、去强调/代码标记、表格竖线转空格。
+- 🤖 **AI 检索增强（RAG）**：英文词 + 中文连续 bigram 分词（去停用词），扫描全部启用笔记切块打分（词频 × 长度权重 + 标题/路径加权），取 ≤4 块、≤3000 字节拼进 system prompt，附「目录 + 必须严格依据片段 + 无命中就说“知识库中没有找到相关内容” + 标注（来源：标题）」；AI 页顶栏 `KB N篇 / KB 空 / KB 关`，`Ctrl+K` 任意页开关知识库上下文，对话流显示 `· 知识库：引用 N 篇（…）`。
+- 🏠 **主页三卡片 Hub**：启动直接进主页（○ 任务 / ■ 知识 / ● AI），左右键或 `,` `/` 选卡、`Enter` 进入，`T/K/A/N/S/H` 快捷字母；设置扩为 7 行（第 7 行「知识库 开 · N 篇 ›」，可切换开关并查看启用篇数）；关于页键位说明同步更新；旧主菜单移除。
+- ⌨️ **无 Fn 直接键位**（Cardputer ADV 重写 TCA8418 驱动）：`` ` `` = Esc，非输入态 `;` `.` = 上/下、`,` `/` = 左/右、`Backspace` 返回，列表 `N/E/D/T/H/M/Space/Tab` 直接操作；独立修饰键码避免与 `K_ENTER` 冲突。
+- 🩹 **显示抗闪烁**：背光改 100% 常亮（256Hz 10-bit LEDC 在 80% 占空比下闪烁），LVGL 单块整屏缓冲 + PARTIAL 模式整屏一次提交，光标闪烁只改单个 label 文本不再整树重建；`sdkconfig.defaults` 的 `CONFIG_LWIP_MAX_SOCKETS` 提到 8（`esp_http_server` 需要）。
+- 🧪 **真机验证**：4 篇样例（含中文嵌套路径 / frontmatter / 任务列表 / wiki 链接）经串口与 Wi-Fi 网页两种通道导入；`kbquery` 中文/英文命中与未命中行为正确；设备端编辑保存、新建、启停、两次确认删除均通过；mock OpenAI SSE 端点确认 system prompt 含检索片段与规则、回答流式上屏并显示引用来源；主机单元测试 `ALL KB TESTS PASSED`。
+
+## 🛠️ 修掉的真机坑（都踩过，记一下）
+
+- 🕳️ httpd 默认 `max_open_sockets=7` 超过 `LWIP_MAX_SOCKETS-3` 上限，`httpd_start` 直接返回 `ESP_ERR_INVALID_ARG` → 显式设 4 个并加 1.5s 重试节流。
+- 💥 httpd 任务栈 8KB 在 `read_file()`/`scan_dir()` 栈上 8KB/1.2KB 缓冲叠加后溢出，表现为上传成功后 `malloc/free target pointer is outside heap areas` 崩溃重启 → 缓冲改堆分配、httpd 栈提到 10KB。
+
+---
+
 # 🌳📟 Bonsai GTD for Cardputer ADV — v1.0.0 首发！（2026-12-21）
 
 > 🪴 **Palm OS 的盆景树，终于在一个没有 PSRAM 的 ESP32-S3 上开枝散叶了！**

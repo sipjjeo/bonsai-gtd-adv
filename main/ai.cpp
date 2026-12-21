@@ -26,6 +26,7 @@ static bool s_connected = false;
 static bool s_connecting = false;
 static bool s_sntp_started = false;
 static std::string s_ssid, s_pass;
+static std::string s_ip;
 static int64_t s_last_try_ms = 0;
 
 static void time_sync_cb(struct timeval *tv) {
@@ -40,11 +41,18 @@ static void net_event(void *arg, esp_event_base_t base, int32_t id, void *data) 
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         s_connected = false;
         s_connecting = false;
+        s_ip.clear();
         s_last_try_ms = now_ms();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_connected = true;
         s_connecting = false;
-        ESP_LOGI(TAG, "got ip");
+        if (data) {
+            const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)data;
+            char ipb[20] = {0};
+            esp_ip4addr_ntoa(&ev->ip_info.ip, ipb, sizeof ipb);
+            s_ip = ipb;
+        }
+        ESP_LOGI(TAG, "got ip %s", s_ip.c_str());
         if (!s_sntp_started) {
             setenv("TZ", "CST-8", 1);
             tzset();
@@ -85,6 +93,7 @@ void ai_net_set_creds(const std::string &ssid, const std::string &pass) {
     s_pass = pass;
     s_connected = false;
     s_connecting = false;
+    s_ip.clear();
     esp_wifi_disconnect();
     if (ssid.empty()) return;
     wifi_config_t c;
@@ -112,6 +121,7 @@ void ai_net_poll(void) {
 
 bool ai_net_connected(void) { return s_connected; }
 std::string ai_net_ssid(void) { return s_ssid; }
+std::string ai_net_ip(void) { return s_ip; }
 std::string ai_net_status_text(void) {
     if (s_connected) return "Wi-Fi ✓";
     if (s_connecting) return "Wi-Fi …";

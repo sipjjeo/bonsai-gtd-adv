@@ -141,7 +141,8 @@ std::string read_file(const std::string &path, bool *ok) {
     FILE *f = fopen(path.c_str(), "rb");
     if (!f) { if (ok) *ok = false; return ""; }
     std::string out;
-    char buf[8192];
+    /* keep this buffer small: read_file() is also called from tasks with modest stacks (httpd, AI worker) */
+    char buf[2048];
     size_t n;
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
     fclose(f);

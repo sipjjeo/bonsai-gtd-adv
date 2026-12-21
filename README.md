@@ -4,8 +4,8 @@
 
 # 🌳 Bonsai GTD · 📟 M5Stack Cardputer ADV
 
-> 🪴 **Palm OS 的 Bonsai 大纲树，住进了 240×135 的口袋里。**
-> ESP32-S3FN8 没有 PSRAM、只有 512KB SRAM？没关系 —— 中文拼音输入法、4 档字号字库、5 套主题 × 明暗、AI 流式对话、JSON 掉电保存，全给它栽进去了，还留了约 **210KB** 空闲堆当私房钱 💰🌱
+> 🪴 **Palm OS 的 Bonsai 大纲树，住进了 240×135 的口袋里，还顺手背了个 Obsidian 知识库。**
+> ESP32-S3FN8 没有 PSRAM、只有 512KB SRAM？没关系 —— 中文拼音输入法、4 档字号字库、5 套主题 × 明暗、AI 流式对话、**Obsidian 知识库导入 + 设备端检索增强问答（RAG）**、JSON 掉电保存，全给它栽进去了，还留了约 **158KB** 空闲堆当私房钱 💰🌱
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-5F7F6C.svg"></a>
@@ -41,7 +41,7 @@
 esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 bonsai-gtd-adv-v1.0.0-full.bin
 ```
 
-Windows 举例：`-p COM8`；Linux 举例：`/dev/ttyACM0`。刷完按一下机身 RST（或用 esptool 的 `--after hard_reset`），屏幕亮起 **大纲列表**，里面已经躺好 9 条装修主题的演示数据 🏠✨
+Windows 举例：`-p COM8`；Linux 举例：`/dev/ttyACM0`。刷完按一下机身 RST（或用 esptool 的 `--after hard_reset`），屏幕亮起 **主页三卡片 Hub（○ 任务 / ■ 知识 / ● AI）**，任务卡片里已经躺好 9 条装修主题的演示数据 🏠✨
 
 > 💡 想回到出厂状态？先 `esptool --chip esp32s3 -p <PORT> erase_flash`，再刷 `full.bin`，首次启动会自动重新种下演示数据。
 > 如果 App 正在运行导致进不了下载模式：按住 **BtnG0 + BtnRST** 再松开 BtnRST。
@@ -58,6 +58,8 @@ esptool --chip esp32s3 -p <PORT> -b 460800 write_flash \
 
 ## 🎨 UI 长啥样？
 
+> 🔁 **v1.1 起主页改版**：启动直接进 **三卡片 Hub**（○ 任务 / ■ 知识 / ● AI），左右键或 `,` `.` 在卡片间移动，`Enter` 进入；**知识库升为一等公民**：知识库列表（●/○ 启停态 + 文件夹/体积）、阅读（自动滚动、进度百分比）、编辑（拼音输入 + 末尾追加 + 退格）、导入（Wi-Fi 网页地址 / USB 串口命令提示）四屏；设置变成 7 行（新增「知识库 开 · N 篇」总开关）。旧版 5 屏改用无 Fn 直接键位，背光 100% 常亮、整屏单缓冲防闪烁。下文示意图为 v1.0 重绘版，最新真机抓屏见 Release 资产。
+>
 > 📝 下面 5 张是**界面示意图**：按固件实际使用的 240×135 坐标（`main/app.cpp`）和 `main/theme.cpp` 里的色板 1:1 重绘，放大 3 倍展示，不是真机屏摄（真机抓屏依赖 USB 串口，本仓库暂未附真机照片）。
 
 | 大纲 · 树形列表 | 详情 · 5 个可调字段 |
@@ -89,7 +91,7 @@ esptool --chip esp32s3 -p <PORT> -b 460800 write_flash \
 
 ## ✨ 都塞进了啥
 
-- **5 屏主 UI**：大纲 / 详情 / 编辑（含候选栏）/ AI 流式对话 / 设置；外加主菜单、关于、AI 配置、文本输入 4 个辅助页。
+- **主页 Hub + 4 屏任务流 + 知识库 4 屏**：启动进三卡片主页（任务 / 知识 / AI）；任务仍是大纲 / 详情 / 编辑 / AI 对话 / 设置 7 行；知识库有列表 / 阅读 / 编辑 / 导入 4 屏；另有关于、AI 配置、文本输入辅助页（旧的主菜单已移除，主页就是菜单）。
 - **大纲式 GTD**：待办 / 任务 / 项目 / 备注 4 种类型，优先级 无/高/中/低，状态 待办/进行中/等待/已完成，到期日、进度、分类标签（`#家装饰` 这种）、备注；6 个视图（全部 / 未完成 / 下一步 / 等待中 / 项目 / 本周到期）`Tab` 循环；父条目折叠、派生进度。
 - **原地编辑**：`Z/C` 切类型、优先级、到期日 ±1 天（当天再减清除）、进度 ±5%；`Esc` 保存，新建后直接跳详情；`DEL` 删除（连同子项，toast「已删除」）。
 - **精简拼音输入法**：
@@ -98,7 +100,13 @@ esptool --chip esp32s3 -p <PORT> -b 460800 write_flash \
   - ✏️ 标题/备注输入框自带「拼音 → 中文」组字条，`zhengli` → `1 整理` 实测可用。
 - **中文字库**：Noto Sans CJK SC 子集（约 3,900 字形：ASCII + 符号 + GB2312 一级字 + 全角标点），10 / 11 / 12 / 14 px 四档 4bpp 抗锯齿字体，设置页即时切换全局字号。
 - **单文件 JSON 存储**：`/data/bonsai.json`，FATFS + wear_leveling 分区（2.875MB）；条目、视图、设置、对话记录全在一个文件；写临时文件再 rename 的原子写；首次启动自动种子 9 条演示数据。
-- **AI 流式对话**：OpenAI 兼容 `POST /chat/completions`（SSE `stream:true`），支持 HTTPS（内置 CA bundle）或局域网 HTTP；后台 FreeRTOS 任务 + 互斥锁，生成时 UI 不卡；`Esc` 取消；上下文 = 最近 6 条消息 + GTD 大纲摘要（截断 1800 字节）。
+- **AI 流式对话 + 知识库 RAG**：OpenAI 兼容 `POST /chat/completions`（SSE `stream:true`），支持 HTTPS（内置 CA bundle）或局域网 HTTP；后台 FreeRTOS 任务 + 互斥锁，生成时 UI 不卡；`Esc` 取消；上下文 = 最近 6 条消息 + GTD 大纲摘要（挂知识库时摘要压到 900 字节，把预算让给笔记片段）。
+- **📚 Obsidian 知识库**（`/data/kb/`）：
+  - 导入：**Wi-Fi 网页**（知识库页按 `I`，同一局域网浏览器开 `http://<设备IP>:8080`，选整个 Obsidian 库文件夹或多选 `.md`，保留嵌套目录与相对路径）或 **USB 串口**（`python tools/kb_import.py COM6 <库目录>`，零依赖只需 pyserial）；只收 `.md/.markdown/.txt`，自动跳过 `.obsidian`/`.trash` 等隐藏目录、图片附件、空文件与 >48KB 文件；上限 300 篇 / 单篇 48KB / 总量 1.6MB，保留相对路径最多 5 层子目录。
+  - 设备端操作：列表 `Enter` 读、`E` 改、`T` 启停（停用笔记不进 AI 上下文，存 `/data/kb_disabled.txt`）、`D` 连按两次删除、`N` 新建笔记、`I` 进入导入页（显示 Wi-Fi 网页地址或未联网提示与 USB 命令）。
+  - Markdown 渲染：去 YAML frontmatter（`title:` 优先做标题）、取首个 `#` 标题，任务列表 `- [ ]`→`□`、`- [x]`→`■`，`[[链接|别名]]` 转成可读文本，`![[图]]`→`[图:x]`，去强调/代码标记符号，去表格分隔线，保留段落换行。
+  - 检索：问题分词（英文词 + 连续中文 bigram，去停用词），单遍扫描所有启用笔记、切块打分（词频 + 标题/路径加权），取 ≤4 块、总量 ≤3000 字节，附「知识库目录 + 必须严格依据片段作答 + 无命中答复“知识库中没有找到相关内容” + 标注（来源：笔记标题）」规则拼进 system prompt；AI 页顶栏显示 `KB N篇` / `KB 空` / `KB 关`，`Ctrl+K` 全局切换知识库上下文开关（Toast 提示），命中时对话流里显示 `· 知识库：引用 N 篇（标题…）`。
+  - 设备端可编辑上限 8KB（超出提示改用电脑/网页导入）；编辑仅支持末尾追加、退格、拼音输入与 `Enter` 换行，`` ` `` 保存返回。
 - **人话错误提示**：HTTPS 地址在未配 Wi-Fi 时提示「未配置 Wi-Fi：请先到 设置 → Wi-Fi 填写名称和密码」，已配但未连上提示「Wi-Fi 未连接：请检查密码/信号，稍候重试」，草稿保留不丢；其余 HTTP / 网络 / API 错误才直接显示原始信息。
 - **设备内自检**：开机串口日志 `selftest: dict=ok lookup(zhengli)=ok first=整理` / `selftest: items=9 views=6 chat=0 heap_free≈210620 heap_min≈210588`。
 
@@ -115,18 +123,23 @@ esptool --chip esp32s3 -p <PORT> -b 460800 write_flash \
 
 ## 🎮 按键速查
 
-> 💡 Cardputer ADV 原生键盘没有独立方向键：`Fn` 组合见「关于」页（`Fn+` ` = Esc、`Fn+;/.` = 上/下、`Fn+,//` = 左/右、`Fn+BS` = Del）。下表在非文本输入场景直接把 `F/X/Z/C` 当方向键用。
+> 💡 Cardputer ADV 原生键盘没有方向键：**不需要按 Fn**，非输入态下直接把 `` ` `` 当 Esc、`;` `.` 当上/下、`,` `/` 当左/右（列表中 `F/X/Z/C` 或 `Shift+,/.` 等旧习惯已全部让位给直接键位）。`Backspace` 在列表页/子页面返回上一级，主页的返回即退出。
 
 | 场景 | 按键 |
 |---|---|
-| 任意页 | `Ctrl+Space` 切中/英输入法（Toast 提示） |
-| 大纲列表 | `F/X` 或 `↑/↓` 选择 · `Enter` 详情 · `N` 新建 · `E` 编辑 · `Tab` 切视图 · `Z/C` 上移/下移 · `Space` 或 `←/→` 折叠/展开 · `DEL` 删除 · `Esc` 菜单 · `?`/`H` 关于 |
-| 详情 | `F/X` 选字段 · `Z/C` 或 `←/→` 调整（进度等）· `Enter`/`E` 编辑 · `DEL` 删除 · `Esc` 返回 |
-| 编辑 | `F/X` 选字段 · `Z/C` 改类型/优先级/到期 · `Enter` 进入文本输入 · `Esc` 保存 · `DEL` 删除 |
-| 文本输入 | 直接打字（英文）· `Ctrl+Space` 切拼音 · 空格上屏首候选 · `1–5` 选词 · `,` `.` 翻页 · `Enter` 完成 · `Esc` 退出文本模式 |
-| AI 助手 | `Enter` 发送 · `F/X` 滚动 · `Esc` 取消/返回 |
-| 设置 | `F/X` 选行 · `Z/C` 调整 · `Enter` 编辑/进入 · `Esc` 返回 |
-| 菜单 | `F/X` 选择 · `Enter` 确定 · `Esc` 返回（AI 助手 / 设置 / 新建任务 / 关于 Bonsai GTD） |
+| 任意页 | `Ctrl+Space` 切中/英输入法 · `Ctrl+K` 开/关 AI 知识库上下文（Toast 提示） |
+| 主页 Hub | `,` `/` 或 `;` `.` 在三张卡片间循环 · `Enter` 进入选中卡片 · 快捷字母 `T` 任务 · `K` 知识库 · `A` AI · `N` 新建任务 · `S` 设置 · `H` 关于 |
+| 任务大纲列表 | `;/.` 上/下选择 · `Enter` 详情 · `N` 新建 · `E` 编辑 · `Tab` 切视图 · `Z/C` 折叠/展开（或 `Space`/左右）· `D` 删除 · `` ` `` 或 `Backspace` 回主页 |
+| 任务详情 | `;/.` 选字段 · `< >`（Shift+,/.）或 `Z/C` 调整 · `Enter`/`E` 编辑 · `` ` `` 返回 |
+| 任务编辑 | `;/.` 选字段 · `Enter` 进入文本输入 · `` ` `` 保存 · `Ctrl+Space` 拼音 |
+| 文本输入 | 直接打字 · `Ctrl+Space` 或 `Tab` 切拼音 · `空格` 上屏首候选 · `1–5` 选词 · `,` `.` 翻页 · `Enter` 完成/换行 · `` ` `` 退出/保存 |
+| 知识库列表 | `;/.` 选择 · `Enter` 阅读 · `E` 编辑 · `T` 启停 · `D` 按两次删除 · `N` 新建 · `I` 导入 · `` ` `` 回主页 |
+| 知识库阅读 | `;/.` 上下滚动 36px · `,` `/` 左右翻 78px · `Enter`/`E` 编辑 · `T` 启停 · `D` 两次删除 · `` ` `` 返回列表 |
+| 知识库编辑 | 直接打字（拼音候选条在底部）· `Enter` 换行 · `Backspace` 删字 · `` ` `` 保存并返回阅读页 |
+| 知识库导入 | 联网时显示 `http://<IP>:8080` 上传页地址，上传后自动刷新篇数；未联网时提示先配 Wi-Fi 或走 USB 串口 · `` ` `` 返回列表 |
+| AI 助手 | 直接打字 · `Enter` 发送 · `;/.` 滚动历史（草稿为空时）· `Esc` 取消生成/返回主页 · 顶栏 `KB N篇` 状态 |
+| 设置（7 行） | `;/.` 选行（主题/明暗/字号/输入法/Wi-Fi/AI API/知识库）· `,` `/` 或 `< >` 调整 · `Enter` 切换/进入 · `` ` `` 回主页；「知识库」行 = 开/关 + 启用篇数 `›` |
+| 关于页 | `` ` ``/`Enter`/`Backspace` 回主页 |
 
 ---
 
@@ -156,8 +169,10 @@ esptool --chip esp32s3 -p <PORT> -b 460800 write_flash \
 bonsai-gtd-adv/
 ├── CMakeLists.txt / partitions.csv / sdkconfig.defaults
 ├── main/
-│   ├── app.cpp          UI 状态机：9 个界面、按键分发、diag 控制台（约 1,600 行）
-│   ├── ai.cpp / ai.h    Wi-Fi STA + mbedTLS + OpenAI 兼容 SSE 流式对话（后台任务）
+│   ├── app.cpp          UI 状态机：13 个界面（主页 Hub / 任务 4 屏 / AI / 设置 7 行 / 知识库 4 屏 / 关于 / AI 配置 / 输入）、按键分发、diag 控制台
+│   ├── kb.cpp / kb.h    Obsidian 知识库：扫描/读写/启停/新建/删除、Markdown → 纯文本、CJK bigram + 英文词检索、RAG 上下文拼装
+│   ├── kb_http.cpp/.h   Wi-Fi 知识库导入网页（GET `/`，POST `/api/put?p=<相对路径>`，流式写 `.kbtmp` 再原子改名）
+│   ├── ai.cpp / ai.h    Wi-Fi STA + mbedTLS + OpenAI 兼容 SSE 流式对话（后台任务），`ai_net_ip()` 供导入页显示 IP
 │   ├── display.c / .h   ST7789V2 SPI 驱动 + LVGL 显示/输入适配
 │   ├── kbd.c / .h       TCA8418 键盘驱动（I²C 扫描 → 键码）
 │   ├── store.cpp / .h   JSON 存储（/data/bonsai.json）+ 设置 + 聊天记录 + GTD 摘要
@@ -169,6 +184,7 @@ bonsai-gtd-adv/
 │   ├── fonts/           font_cn_10/11/12/14.c（lv_font_conv 生成）
 │   └── assets/pinyin.bin
 ├── tools/make_assets.py 生成符号表 + 精简拼音词库（需邻接的 rime-pinyin-simp 数据）
+├── tools/kb_import.py   USB 串口批量导入 Obsidian 库（需 pip install pyserial；--list 列出设备笔记，--query 试检索，--dry-run 预览）
 ├── build_assets/        symbols_adv.txt、pinyin.bin
 ├── docs/img/            界面示意图（240×135 重绘 ×3）与五主题色板图
 ├── docs/RELEASE_NOTES.md
@@ -195,7 +211,7 @@ python -m esptool --chip esp32s3 merge_bin -o build/bonsai_adv_full.bin \
 
 `CONFIG_LV_BUILD_EXAMPLES=n` / `CONFIG_LV_BUILD_DEMOS=n` 已写进 `sdkconfig.defaults`；`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` 提供串口日志与 diag 控制台。
 
-- 📏 当前 app 镜像：`0x255050` 字节（2,445,392 B），factory 5MB 分区剩 53%。
+- 📏 当前 app 镜像：2,502,464 B（含知识库与导入网页），factory 5MB 分区占约 48%。
 - 🧪 可选：`main/app.cpp` 里留了 USB 串口 diag 控制台（`k <sym> [mods]` 注入按键、`shot` 导出 240×135 渲染缓冲十六进制、`state` 打印界面状态、`rebuild` 重绘），方便无真机手测时做自动巡检；量产可删掉 `app_loop_once()` 开头的 `diag_poll()` 调用。
 
 ---
@@ -205,9 +221,10 @@ python -m esptool --chip esp32s3 merge_bin -o build/bonsai_adv_full.bin \
 | 项目 | 数值 |
 |---|---|
 | 芯片 | ESP32-S3FN8 · 8MB Flash · 512KB SRAM · **无 PSRAM** |
-| app 镜像 | 2,445,392 B（factory 5MB 分区占用 47%） |
-| 合并镜像 | 2,510,928 B（sha256 `ff3a7f73…6160e9e`） |
-| 开机空闲堆 | ≈ 210,620 B（`heap_min` ≈ 210,588 B） |
+| app 镜像 | 2,502,464 B（factory 5MB 分区占用约 48%） |
+| 合并镜像 | 2,568,000 B（sha256 `4f4ed03e…7507346`） |
+| 开机空闲堆 | ≈ 157,600 B（`heap_min` ≈ 157,400 B；另开 httpd/AI 任务时临时再占栈） |
+| 知识库上限 | 300 篇 · 单篇 48KB（设备端可编辑 ≤8KB）· 总量 1.6MB · 嵌套 ≤5 层 · 检索片段 ≤3000 字节 |
 | 拼音词库 | 135,039 B（4,082 单字 + 6,571 词） |
 | 中文字库 | 4 档 × ~3,900 字形 × 4bpp |
 
@@ -216,7 +233,10 @@ python -m esptool --chip esp32s3 merge_bin -o build/bonsai_adv_full.bin \
 ## 🗺️ 已知坑 & 路线图
 
 - 🖥️ **真机屏色/方向**：截图来自固件的 LVGL 渲染缓冲；面板 `MADCTL 0x6C` / `RAMCTRL 0xC8` 的最终观感请以肉眼为准，若偏色可把 `main/display.c` 的 `RAMCTRL` 改回 M5GFX 原值 `0xC0` 试试。
-- 🤖 **AI 实测范围**：流式对话、未配置 Wi-Fi / 未连接分支、配置掩码输入已跑通；真实 LLM 回复需自备 Wi-Fi 与 API Key 后体验。
+- 🤖 **AI 实测范围**：流式对话、未配置 Wi-Fi / 未连接分支、配置掩码输入已跑通；知识库 RAG 已在本机 mock OpenAI SSE 端点上验证：设备发出的 system prompt 含检索片段与作答规则，回答按片段流式上屏并标注「知识库：引用 N 篇（标题）」；真实在线 LLM 回复仍需自备 Wi-Fi 与 API Key 后体验。
+- 📚 **知识库导入**：Wi-Fi 网页上传（GET 首页 / POST 保存 / 越权路径与隐藏目录 400 / 空文件 413 / 同名覆盖）与 USB 串口导入、设备端阅读/编辑保存/新建/启停/两次确认删除均已真机验证；仅支持 `.md/.markdown/.txt`，图片附件不进设备。
+- ⌨️ **串口重连**：USB-Serial-JTAG 打开串口会触发复位（正常现象），批量导入脚本按行协议逐篇 ACK，无需按键配合。
+- 📶 **Wi-Fi 连接**：部分 AP 首次认证可能重试 10–20 秒才拿到 IP，导入页联网后会立即自动启动 8080 端口服务。
 - 🔤 精简拼音按 GB2312 一级字 + Rime 高频词裁剪，生僻字与五笔未包含（完整版在 CardputerZero Linux 版里）。
 - 📶 仅 2.4GHz Wi-Fi；🔐 Wi-Fi 密码与 API Key 明文存于本机 `/data/bonsai.json`（不上传任何服务器，但也别把设备借给奇怪的人 😜）。
 - 🗓️ 路线图：M5Burner / M5Launcher 上架素材、真机屏摄、OTA、更多词库、自定义视图。
@@ -236,7 +256,8 @@ python -m esptool --chip esp32s3 merge_bin -o build/bonsai_adv_full.bin \
 
 **Bonsai GTD for M5Stack Cardputer ADV** — a native ESP-IDF v5.4 firmware (ESP32-S3FN8, 8MB flash, 512KB SRAM, **no PSRAM**, 240×135 ST7789V2, TCA8418 keyboard) that puts a Palm-OS-Bonsai-style outline GTD into your pocket:
 
-- 🌳 Outline list / detail / in-place editor / streaming AI chat / settings (5 main screens + 4 helper screens)
+- 🌳 Boot-to home hub (Tasks / Knowledge / AI cards) · outline list / detail / in-place editor · streaming AI chat · 7-row settings
+- 📚 **Obsidian knowledge base**: import a vault over Wi-Fi (web page at `http://<device-ip>:8080`) or USB serial (`tools/kb_import.py`), browse / edit / enable / delete / create notes on device, and AI answers are grounded in retrieved note fragments (RAG, ≤3000 B, citations by note title; `Ctrl+K` toggles KB context)
 - 🉑 Trimmed Pinyin IME (4,082 GB2312 L1 chars + 6,571 phrases, ≤6 candidates per key), Ctrl+Space EN/ZH toggle
 - 🔤 4 font sizes (10/11/12/14 px) · 🎨 5 themes × light/dark/auto
 - 💾 Single-file JSON store on a wear-levelled FATFS partition (`/data/bonsai.json`), auto-seeded with 9 demo items

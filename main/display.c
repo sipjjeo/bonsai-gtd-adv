@@ -37,10 +37,18 @@ static bool color_done_cb(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_d
     return false;
 }
 
+/* M5GFX drives this panel's backlight at 256 Hz: the LED driver/boost on
+ * DISP_BL (G38) cannot follow fast PWM (a 5 kHz signal left the backlight
+ * dark).  256 Hz x 10-bit needs a divider of 80MHz/(256*1024)=305, which
+ * LEDC can produce (8-bit would need 1220 > 1023). */
+#define BL_DUTY_MAX 1023u
+
 void display_backlight(uint8_t percent) {
     if (percent > 100) percent = 100;
-    uint32_t duty = (255u * percent) / 100u;
-    if (duty < 8 && percent > 0) duty = 8;
+    /* 100% = constant on: the 256 Hz LED driver ripple is what made the panel
+     * look like it was flickering at partial duty, so full duty is the steady state. */
+    uint32_t duty = (percent >= 100) ? BL_DUTY_MAX : (BL_DUTY_MAX * percent) / 100u;
+    if (duty < 32 && percent > 0) duty = 32;
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
@@ -49,10 +57,10 @@ esp_err_t display_init(void) {
     /* Backlight PWM on G38 (also RGB LED power enable) */
     ledc_timer_config_t tcfg = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
-        .duty_resolution = LEDC_TIMER_8_BIT,
+        .duty_resolution = LEDC_TIMER_10_BIT,
         .timer_num = LEDC_TIMER_0,
-        .freq_hz = 5000,
-        .clk_cfg = LEDC_AUTO_CLK,
+        .freq_hz = 256,
+        .clk_cfg = LEDC_APB_CLK,
     };
     ledc_timer_config(&tcfg);
     ledc_channel_config_t ccfg = {
@@ -65,7 +73,7 @@ esp_err_t display_init(void) {
         .intr_type = LEDC_INTR_DISABLE,
     };
     ledc_channel_config(&ccfg);
-    display_backlight(80);
+    display_backlight(0); /* keep the panel dark until the first clean frame */
 
     /* Reset pulse */
     gpio_config_t rst_cfg = {
@@ -143,6 +151,23 @@ esp_err_t display_init(void) {
     lcd_cmd(0x13, NULL, 0); /* NORON */
     vTaskDelay(pdMS_TO_TICKS(20));
     lcd_cmd(0x29, NULL, 0); /* DISPON */
+    /* clear GRAM to black so no power-on noise is ever shown, then light it up
+     * at 100% (constant DC, zero PWM ripple) */
+    {
+        static const uint16_t black_line[240] = {0};
+        uint16_t xs = PANEL_COL_OFF, xe = PANEL_COL_OFF + 239;
+        uint16_t ys = PANEL_ROW_OFF, ye = PANEL_ROW_OFF + 134;
+        uint8_t ca[4] = {(uint8_t)(xs >> 8), (uint8_t)xs, (uint8_t)(xe >> 8), (uint8_t)xe};
+        uint8_t ra[4] = {(uint8_t)(ys >> 8), (uint8_t)ys, (uint8_t)(ye >> 8), (uint8_t)ye};
+        s_done_cb = NULL;
+        esp_lcd_panel_io_tx_param(s_io, 0x2A, ca, 4);
+        esp_lcd_panel_io_tx_param(s_io, 0x2B, ra, 4);
+        esp_lcd_panel_io_tx_color(s_io, 0x2C, black_line, sizeof black_line);
+        for (int r = 1; r < 135; r++)
+            esp_lcd_panel_io_tx_color(s_io, -1, black_line, sizeof black_line);
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+    display_backlight(100);
     ESP_LOGI(TAG, "ST7789V2 240x135 initialized");
     return ESP_OK;
 }

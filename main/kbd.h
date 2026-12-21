@@ -34,6 +34,9 @@ void kbd_poll(void);
 bool kbd_next(KeyEvent *out);
 uint8_t kbd_mods(void);
 void kbd_flush(void);
+/* USB-serial diagnostics: dump TCA8418 registers/counters, or probe the I2C bus. */
+void kbd_dump_info(void);
+void kbd_i2c_scan(void);
 
 #ifdef __cplusplus
 }
