@@ -1,0 +1,34 @@
+# Publish Record · Bonsai GTD for Cardputer ADV
+
+Keep this file in the project root and update it when the repository, release assets details, or verification status change.
+
+## Repository
+
+- GitHub: <https://github.com/sipjjeo/bonsai-gtd-adv> (public, default branch `main`)
+- Owner / uploader: `sipjjeo` (`154585853+sipjjeo@users.noreply.github.com`, commit email hidden)
+- License: MIT (see `LICENSE`)
+- Description: 🌳📟 Bonsai GTD for M5Stack Cardputer ADV — 240×135 ESP-IDF firmware: outline GTD, trimmed Pinyin IME, 5 themes × light/dark, streaming AI chat. 把盆景大纲树种进 512KB SRAM 的口袋里 🌱
+- Topics: `esp32-s3` `esp-idf` `cardputer` `cardputer-adv` `m5stack` `gtd` `lvgl` `pinyin` `firmware` `bonsai`
+- Homepage / design report: <https://4mpeb5pantx4h.doubao.link/app/app_17mbhkehdy4>
+
+## Release
+
+- Tag: `v1.0.0`
+- Release: pending (created right after the first push)
+- Assets: `bonsai-gtd-adv-v1.0.0-full.bin`, `bonsai-gtd-adv-v1.0.0-app.bin`, `bootloader.bin`, `partition-table.bin`, `flash_args.txt`, `SHA256SUMS`, `bonsai-gtd-adv-1.0.0-src.tar.gz`
+
+## Firmware identity (built & flashed to Cardputer ADV on COM8, 2026-12-20)
+
+- `bonsai-gtd-adv-v1.0.0-full.bin` (2,510,928 B) sha256 `ff3a7f731779f6db823efcca8a84578bb3e9c6588c8aff0dceb91b34b6160e9e`
+- `bonsai-gtd-adv-v1.0.0-app.bin` (2,445,392 B) sha256 `6767283d82e865f8590f46962f0d45009839d31c80c104bace4d374cacdb7afc`
+- `bootloader.bin` (20,784 B) sha256 `9555bf448d235c70d5e066a32d959ba1420dc69c05a3f7c66c3bfe43b6ea6dbb`
+- `partition-table.bin` (3,072 B) sha256 `211881ac4531994fcd1f8c1a6fc5df8eff644c4f371720365ef74ae56dd188ec`
+- On-device self-test after flashing: `selftest: dict=ok lookup(zhengli)=ok first=整理`, `items=9 views=6 chat=0`, `heap_free≈210620`, `heap_min≈210588`
+
+## Verification checklist
+
+- [x] Repo created public; `main` + tag `v1.0.0` pushed
+- [x] No secrets / local paths / build outputs committed (`.gitignore` excludes `build/`, `sdkconfig`, `managed_components/`, `firmware/`)
+- [x] LICENSE (MIT), README (emoji), THIRD_PARTY_NOTICES, docs/img UI redraws, docs/RELEASE_NOTES.md included
+- [ ] Release v1.0.0 published with all 7 assets
+- [ ] Re-downloaded all assets and verified SHA-256

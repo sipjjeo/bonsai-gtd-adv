@@ -1,0 +1,25 @@
+# ESP-IDF build outputs & local config
+/build/
+/sdkconfig
+/sdkconfig.old
+managed_components/
+
+# Firmware binaries & archives are published via GitHub Releases, not in git
+/firmware/
+/release/
+/shots/
+*.elf
+*.map
+
+# Future real-device screenshots (drop PNGs into docs/screenshots/ locally if you want)
+/docs/screenshots/
+
+# Editors / OS / Python
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+*.o
+*.log
