@@ -35,6 +35,13 @@ int kb_enabled_count();
 bool kb_is_enabled(const std::string &rel);
 
 bool kb_read(const std::string &rel, std::string &out);
+/* File size in bytes (0 for empty), or -1 if missing / invalid path. */
+long kb_file_size(const std::string &rel);
+/* Streaming, low-RAM reader for the note screen: converts a note to wrapped
+ * display lines (max ~200px wide) with the same Markdown rules as md_plain().
+ * Counts all display lines and appends lines [first, first+count) to *out.
+ * Returns the total number of display lines. */
+int kb_stream_lines(const std::string &rel, int first, int count, std::vector<std::string> *out);
 bool kb_write(const std::string &rel, const std::string &content, std::string *err = nullptr);
 bool kb_delete(const std::string &rel);
 bool kb_set_enabled(const std::string &rel, bool enabled);

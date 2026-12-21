@@ -195,169 +195,182 @@ std::string md_title(const std::string &content, const std::string &fallback) {
     return u8_cut(fallback, 48);
 }
 
+/* Convert one raw Markdown line into readable plain text (Obsidian flavour).
+ * in_code / prev_blank carry state across lines. Returns true when out_line
+ * should be emitted (an empty out_line means a paragraph break). */
+static bool md_convert_line(const std::string &line0, bool &in_code, bool &prev_blank, std::string &out_line) {
+    out_line.clear();
+    std::string line = line0;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::string t = trim(line);
+    if (starts_with(t, "```") || starts_with(t, "~~~")) { in_code = !in_code; return false; }
+    if (in_code) {
+        out_line = line;
+        prev_blank = false;
+        return true;
+    }
+    if (t.empty()) {
+        if (!prev_blank) { prev_blank = true; return true; }
+        return false;
+    }
+    if (is_hr_line(t)) return false;
+    /* skip markdown table separator rows */
+    {
+        bool sep = t.find('-') != std::string::npos || t.find(':') != std::string::npos;
+        for (char c : t) if (c != '|' && c != '-' && c != ':' && c != ' ') { sep = false; break; }
+        if (sep && t.find('|') != std::string::npos) return false;
+    }
+    std::string l = line;
+    /* heading */
+    {
+        size_t k = 0;
+        while (k < l.size() && l[k] == ' ') k++;
+        size_t h = k;
+        while (h < l.size() && l[h] == '#') h++;
+        if (h > k && h < l.size() && l[h] == ' ') {
+            std::string body = trim(l.substr(h));
+            while (!body.empty() && body.back() == '#') body.pop_back();
+            l = trim(body);
+        }
+    }
+    /* blockquote */
+    {
+        std::string tt = trim(l);
+        while (!tt.empty() && tt[0] == '>') { tt = trim(tt.substr(1)); }
+        /* Obsidian callout: [!NOTE] Title */
+        if (!tt.empty() && tt[0] == '[') {
+            size_t rb = tt.find(']');
+            if (rb != std::string::npos && rb > 1 && tt[1] == '!') tt = trim(tt.substr(rb + 1));
+        }
+        l = tt;
+    }
+    /* lists */
+    {
+        size_t s = 0;
+        while (s < l.size() && (l[s] == ' ' || l[s] == '\t')) s++;
+        std::string rest = l.substr(s);
+        if (rest.size() >= 6 && rest[0] == '-' && rest[1] == ' ' && rest[2] == '[' && rest[4] == ']' && rest[5] == ' ') {
+            char mark = rest[3];
+            l = std::string(mark == ' ' ? "□ " : "■ ") + rest.substr(6);
+        } else if (rest.size() >= 2 && (rest[0] == '-' || rest[0] == '*' || rest[0] == '+') && rest[1] == ' ') {
+            l = std::string("· ") + rest.substr(2);
+        } else {
+            l = rest;
+        }
+    }
+    /* tables: drop pipes */
+    if (l.find('|') != std::string::npos) {
+        std::string r;
+        for (char c : l) r += (c == '|') ? ' ' : c;
+        l = trim(r);
+    }
+    /* embeds & images before links: ![[x]] / ![alt](url) */
+    {
+        std::string r;
+        size_t p = 0;
+        while (p < l.size()) {
+            size_t a = l.find("![[", p);
+            if (a != std::string::npos) {
+                size_t b = l.find("]]", a + 3);
+                if (b != std::string::npos) {
+                    r += l.substr(p, a - p);
+                    std::string name = l.substr(a + 3, b - a - 3);
+                    size_t bar = name.find('|');
+                    if (bar != std::string::npos) name = name.substr(bar + 1);
+                    r += "[图:" + name + "]";
+                    p = b + 2;
+                    continue;
+                }
+            }
+            a = l.find("![", p);
+            if (a != std::string::npos) {
+                size_t b = l.find("](", a + 2);
+                size_t c = (b == std::string::npos) ? b : l.find(')', b + 2);
+                if (c != std::string::npos) {
+                    r += l.substr(p, a - p);
+                    std::string alt = l.substr(a + 2, b - a - 2);
+                    r += alt.empty() ? "[图]" : ("[图:" + alt + "]");
+                    p = c + 1;
+                    continue;
+                }
+            }
+            r += l.substr(p);
+            break;
+        }
+        l = r;
+    }
+    /* wikilinks [[target|alias]] / [[target]] */
+    {
+        std::string r;
+        size_t p = 0;
+        while (p < l.size()) {
+            size_t a = l.find("[[", p);
+            size_t b = (a == std::string::npos) ? a : l.find("]]", a + 2);
+            if (a == std::string::npos || b == std::string::npos) { r += l.substr(p); break; }
+            r += l.substr(p, a - p);
+            std::string inner = l.substr(a + 2, b - a - 2);
+            size_t bar = inner.find('|');
+            if (bar != std::string::npos) inner = inner.substr(bar + 1);
+            else {
+                size_t hash = inner.find('#');
+                if (hash != std::string::npos) inner = inner.substr(0, hash) + " " + inner.substr(hash + 1);
+            }
+            r += trim(inner);
+            p = b + 2;
+        }
+        l = r;
+    }
+    /* markdown links [text](url) */
+    {
+        std::string r;
+        size_t p = 0;
+        while (p < l.size()) {
+            size_t a = l.find('[', p);
+            if (a == std::string::npos) { r += l.substr(p); break; }
+            size_t b = l.find("]", a + 1);
+            if (b == std::string::npos || b + 1 >= l.size() || l[b + 1] != '(') { r += l.substr(p, a + 1 - p); p = a + 1; continue; }
+            size_t c = l.find(')', b + 2);
+            if (c == std::string::npos) { r += l.substr(p, a + 1 - p); p = a + 1; continue; }
+            r += l.substr(p, a - p);
+            std::string text = l.substr(a + 1, b - a - 1);
+            std::string url = l.substr(b + 2, c - b - 2);
+            if (text.empty()) text = url;
+            r += text;
+            if (starts_with(url, "http") && !starts_with(text, "http")) r += " (" + url + ")";
+            p = c + 1;
+        }
+        l = r;
+    }
+    /* emphasis / code markers */
+    l = replace_all(l, "**", "");
+    l = replace_all(l, "__", "");
+    l = replace_all(l, "~~", "");
+    l = replace_all(l, "==", "");
+    l = replace_all(l, "`", "");
+    l = trim(l);
+    out_line = l;
+    prev_blank = false;
+    return true;
+}
+
 /* Obsidian markdown → readable plain text. */
 std::string md_plain(const std::string &content) {
     std::string out;
+    out.reserve(std::min<size_t>(content.size(), 8192));
     size_t start = frontmatter_end(content);
     bool in_code = false;
-    size_t i = start;
     bool prev_blank = true;
+    size_t i = start;
     while (i < content.size()) {
         size_t e = content.find('\n', i);
         if (e == std::string::npos) e = content.size();
         std::string line = content.substr(i, e - i);
         i = e + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        std::string t = trim(line);
-        if (starts_with(t, "```") || starts_with(t, "~~~")) { in_code = !in_code; continue; }
-        if (in_code) {
-            out += line;
+        std::string l;
+        if (md_convert_line(line, in_code, prev_blank, l)) {
+            out += l;
             out += '\n';
-            prev_blank = false;
-            continue;
         }
-        if (t.empty()) {
-            if (!prev_blank) { out += '\n'; prev_blank = true; }
-            continue;
-        }
-        if (is_hr_line(t)) continue;
-        /* skip markdown table separator rows */
-        {
-            bool sep = t.find('-') != std::string::npos || t.find(':') != std::string::npos;
-            for (char c : t) if (c != '|' && c != '-' && c != ':' && c != ' ') { sep = false; break; }
-            if (sep && t.find('|') != std::string::npos) continue;
-        }
-        std::string l = line;
-        /* heading */
-        {
-            size_t k = 0;
-            while (k < l.size() && l[k] == ' ') k++;
-            size_t h = k;
-            while (h < l.size() && l[h] == '#') h++;
-            if (h > k && h < l.size() && l[h] == ' ') {
-                std::string body = trim(l.substr(h));
-                while (!body.empty() && body.back() == '#') body.pop_back();
-                l = trim(body);
-            }
-        }
-        /* blockquote */
-        {
-            std::string tt = trim(l);
-            while (!tt.empty() && tt[0] == '>') { tt = trim(tt.substr(1)); }
-            /* Obsidian callout: [!NOTE] Title */
-            if (!tt.empty() && tt[0] == '[') {
-                size_t rb = tt.find(']');
-                if (rb != std::string::npos && rb > 1 && tt[1] == '!') tt = trim(tt.substr(rb + 1));
-            }
-            l = tt;
-        }
-        /* lists */
-        {
-            size_t s = 0;
-            while (s < l.size() && (l[s] == ' ' || l[s] == '\t')) s++;
-            std::string rest = l.substr(s);
-            if (rest.size() >= 6 && rest[0] == '-' && rest[1] == ' ' && rest[2] == '[' && rest[4] == ']' && rest[5] == ' ') {
-                char mark = rest[3];
-                l = std::string(mark == ' ' ? "□ " : "■ ") + rest.substr(6);
-            } else if (rest.size() >= 2 && (rest[0] == '-' || rest[0] == '*' || rest[0] == '+') && rest[1] == ' ') {
-                l = std::string("· ") + rest.substr(2);
-            } else {
-                l = rest;
-            }
-        }
-        /* tables: drop pipes */
-        if (l.find('|') != std::string::npos) {
-            std::string r;
-            for (char c : l) r += (c == '|') ? ' ' : c;
-            l = trim(r);
-        }
-        /* embeds & images before links: ![[x]] / ![alt](url) */
-        {
-            std::string r;
-            size_t p = 0;
-            while (p < l.size()) {
-                size_t a = l.find("![[", p);
-                if (a != std::string::npos) {
-                    size_t b = l.find("]]", a + 3);
-                    if (b != std::string::npos) {
-                        r += l.substr(p, a - p);
-                        std::string name = l.substr(a + 3, b - a - 3);
-                        size_t bar = name.find('|');
-                        if (bar != std::string::npos) name = name.substr(bar + 1);
-                        r += "[图:" + name + "]";
-                        p = b + 2;
-                        continue;
-                    }
-                }
-                a = l.find("![", p);
-                if (a != std::string::npos) {
-                    size_t b = l.find("](", a + 2);
-                    size_t c = (b == std::string::npos) ? b : l.find(')', b + 2);
-                    if (c != std::string::npos) {
-                        r += l.substr(p, a - p);
-                        std::string alt = l.substr(a + 2, b - a - 2);
-                        r += alt.empty() ? "[图]" : ("[图:" + alt + "]");
-                        p = c + 1;
-                        continue;
-                    }
-                }
-                r += l.substr(p);
-                break;
-            }
-            l = r;
-        }
-        /* wikilinks [[target|alias]] / [[target]] */
-        {
-            std::string r;
-            size_t p = 0;
-            while (p < l.size()) {
-                size_t a = l.find("[[", p);
-                size_t b = (a == std::string::npos) ? a : l.find("]]", a + 2);
-                if (a == std::string::npos || b == std::string::npos) { r += l.substr(p); break; }
-                r += l.substr(p, a - p);
-                std::string inner = l.substr(a + 2, b - a - 2);
-                size_t bar = inner.find('|');
-                if (bar != std::string::npos) inner = inner.substr(bar + 1);
-                else {
-                    size_t hash = inner.find('#');
-                    if (hash != std::string::npos) inner = inner.substr(0, hash) + " " + inner.substr(hash + 1);
-                }
-                r += trim(inner);
-                p = b + 2;
-            }
-            l = r;
-        }
-        /* markdown links [text](url) */
-        {
-            std::string r;
-            size_t p = 0;
-            while (p < l.size()) {
-                size_t a = l.find('[');
-                if (a == std::string::npos) { r += l.substr(p); break; }
-                size_t b = l.find("]", a + 1);
-                if (b == std::string::npos || b + 1 >= l.size() || l[b + 1] != '(') { r += l.substr(p, a + 1 - p); p = a + 1; continue; }
-                size_t c = l.find(')', b + 2);
-                if (c == std::string::npos) { r += l.substr(p, a + 1 - p); p = a + 1; continue; }
-                r += l.substr(p, a - p);
-                std::string text = l.substr(a + 1, b - a - 1);
-                std::string url = l.substr(b + 2, c - b - 2);
-                if (text.empty()) text = url;
-                r += text;
-                if (starts_with(url, "http") && !starts_with(text, "http")) r += " (" + url + ")";
-                p = c + 1;
-            }
-            l = r;
-        }
-        /* emphasis / code markers */
-        l = replace_all(l, "**", "");
-        l = replace_all(l, "__", "");
-        l = replace_all(l, "~~", "");
-        l = replace_all(l, "==", "");
-        l = replace_all(l, "`", "");
-        l = trim(l);
-        out += l;
-        out += '\n';
-        prev_blank = false;
     }
     /* trim trailing blank lines */
     while (!out.empty() && out.back() == '\n') out.pop_back();
@@ -427,6 +440,12 @@ static std::string read_capped(const std::string &path, size_t cap, bool *ok) {
     FILE *f = fopen(path.c_str(), "rb");
     if (!f) { if (ok) *ok = false; return ""; }
     std::string out;
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0 && st.st_size > 0) {
+        size_t want = std::min((size_t)st.st_size, cap);
+        /* exact reserve: avoids 2x growth temporarily needing twice the note size */
+        out.reserve(want);
+    }
     char buf[2048];
     size_t n;
     while (out.size() < cap && (n = fread(buf, 1, std::min(sizeof buf, cap - out.size()), f)) > 0) out.append(buf, n);
@@ -440,6 +459,100 @@ bool kb_read(const std::string &rel, std::string &out) {
     bool ok = false;
     out = read_capped(s_root + "/" + rel, 65536, &ok);
     return ok;
+}
+
+long kb_file_size(const std::string &rel) {
+    if (!kb_rel_ok(rel)) return -1;
+    struct stat st;
+    if (stat((s_root + "/" + rel).c_str(), &st) != 0) return -1;
+    return (long)st.st_size;
+}
+
+/* Stream a note line by line: strips UTF-8 BOM + YAML front matter and runs
+ * the same Markdown -> plain conversion as md_plain(), without ever holding
+ * the whole note in RAM.  cb(line) is called per converted line (empty line =
+ * paragraph break); return false from cb to stop early. */
+template <typename F>
+static bool stream_note_lines(const std::string &rel, F cb) {
+    if (!kb_rel_ok(rel)) return false;
+    FILE *f = fopen((s_root + "/" + rel).c_str(), "rb");
+    if (!f) return false;
+    bool in_code = false, prev_blank = true;
+    int fm_state = 0;        /* 0 = before first line, 1 = inside frontmatter, 2 = body */
+    bool first_line = true;
+    bool stop = false;
+    auto process_line = [&](std::string line) {
+        if (stop) return;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (first_line) {
+            first_line = false;
+            if (line.size() >= 3 && (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF)
+                line.erase(0, 3);
+            if (trim(line) == "---") { fm_state = 1; return; }
+            fm_state = 2;
+        }
+        if (fm_state == 1) {
+            std::string t = trim(line);
+            if (t == "---" || t == "...") fm_state = 2;
+            return;
+        }
+        std::string l;
+        if (md_convert_line(line, in_code, prev_blank, l)) {
+            if (!cb(l)) stop = true;
+        }
+    };
+    char buf[512];
+    std::string pending;
+    while (!stop && fgets(buf, sizeof buf, f)) {
+        pending += buf;
+        if (!pending.empty() && pending.back() == '\n') {
+            pending.pop_back();
+            process_line(std::move(pending));
+            pending.clear();
+        } else if (pending.size() > 4000) {
+            /* very long single line: flush a chunk to keep RAM small */
+            process_line(std::move(pending));
+            pending.clear();
+        }
+    }
+    if (!stop && !pending.empty()) process_line(std::move(pending));
+    fclose(f);
+    return true;
+}
+
+/* Streaming reader: convert a note into wrapped display lines (same Markdown
+ * rules as md_plain) without ever holding the whole note in RAM.  Lines wider
+ * than ~200px are hard-wrapped.  Counts every display line and appends the
+ * lines in [first, first+count) to *out.  Returns the total display line count. */
+int kb_stream_lines(const std::string &rel, int first, int count, std::vector<std::string> *out) {
+    if (out) out->clear();
+    int total = 0;
+    stream_note_lines(rel, [&](const std::string &text) -> bool {
+        if (text.empty()) return true;
+        const int kMaxW = 200;                  /* px, conservative vs 224 label width */
+        std::string cur;
+        int w = 0;
+        size_t i = 0;
+        while (i < text.size()) {
+            size_t n = u8next(text, i);
+            int cw = (n - i == 1) ? 6 : 11;
+            if (!cur.empty() && w + cw > kMaxW) {
+                if (out && total >= first && total < first + count) out->push_back(cur);
+                total++;
+                cur.clear();
+                w = 0;
+            }
+            cur.append(text, i, n - i);
+            w += cw;
+            i = n;
+        }
+        if (!cur.empty()) {
+            if (out && total >= first && total < first + count) out->push_back(cur);
+            total++;
+        }
+        return true;
+    });
+    return total;
 }
 
 bool kb_write(const std::string &rel, const std::string &content, std::string *err) {
@@ -500,7 +613,7 @@ std::string kb_new_note(const std::string &title) {
 
 /* ------------------------------ RAG retrieval ------------------------------ */
 struct Term { std::string s; float w; };
-struct Cand { float score; int doc; int start; int len; };
+struct Cand { float score; int doc; std::string text; };
 
 static bool is_cjk(uint32_t cp) {
     return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0xF900 && cp <= 0xFAFF);
@@ -600,30 +713,13 @@ static int count_ci(const std::string &hay, const std::string &needle) {
     return c;
 }
 
-/* Split plain text into ~520 byte chunks at paragraph / line boundaries. */
-static void split_chunks(const std::string &t, std::vector<std::pair<int, int>> &out) {
-    const int kMax = 560, kMin = 160;
-    size_t pos = 0;
-    while (pos < t.size()) {
-        size_t end = std::min(pos + kMax, t.size());
-        if (end < t.size()) {
-            size_t cut = t.rfind("\n\n", end);
-            if (cut != std::string::npos && cut > pos + kMin) {
-                end = cut + 2;
-            } else {
-                cut = t.rfind('\n', end);
-                if (cut != std::string::npos && cut > pos + kMin) {
-                    end = cut + 1;
-                } else {
-                    /* do not split a UTF-8 sequence */
-                    while (end > pos && ((unsigned char)t[end] & 0xC0) == 0x80) end--;
-                }
-            }
-        }
-        if (end <= pos) break;
-        out.push_back({(int)pos, (int)(end - pos)});
-        pos = end;
+static float score_terms(const std::string &piece, const std::vector<Term> &terms) {
+    float sc = 0;
+    for (auto &tm : terms) {
+        int tf = count_ci(piece, tm.s);
+        if (tf > 0) sc += tm.w * (1.0f + logf((float)tf + 1.0f));
     }
+    return sc;
 }
 
 std::string kb_build_context(const std::string &query, size_t maxBytes,
@@ -631,8 +727,19 @@ std::string kb_build_context(const std::string &query, size_t maxBytes,
     if (used_titles) used_titles->clear();
     if (found) *found = false;
     auto docs = kb_list();
-    std::vector<KbDoc> en;
-    for (auto &d : docs) if (d.enabled) en.push_back(d);
+    /* Compact disabled docs out in place instead of copying into a second
+     * vector: a full copy of 134 KbDoc (96 B each + strings) doubled the peak
+     * heap and could fail right after an HTTPS request fragmented the heap. */
+    {
+        size_t w = 0;
+        for (size_t i = 0; i < docs.size(); i++) {
+            if (!docs[i].enabled) continue;
+            if (w != i) docs[w] = std::move(docs[i]);
+            w++;
+        }
+        docs.resize(w);
+    }
+    auto &en = docs;
     if (en.empty()) return "";
 
     /* catalog of enabled titles */
@@ -654,33 +761,51 @@ std::string kb_build_context(const std::string &query, size_t maxBytes,
     const int kMaxPerDoc = 2;
 
     if (!terms.empty()) {
+        auto consider = [&](int di, const std::string &piece, float tboost) {
+            float sc = score_terms(piece, terms);
+            if (sc <= 0) return;
+            sc += tboost;
+            Cand c;
+            c.score = sc;
+            c.doc = di;
+            c.text = piece;
+            if (top.size() < kKeep) top.push_back(std::move(c));
+            else {
+                size_t mi = 0;
+                for (size_t k = 1; k < top.size(); k++) if (top[k].score < top[mi].score) mi = k;
+                if (sc > top[mi].score) top[mi] = std::move(c);
+            }
+        };
         for (size_t di = 0; di < en.size(); di++) {
-            std::string raw;
-            if (!kb_read(en[di].path, raw) || raw.empty()) continue;
-            std::string plain = md_plain(raw);
-            if (plain.empty()) continue;
+            /* Stream the note and score ~560B plain-text chunks as they are
+             * produced: a whole note never has to live in RAM. */
             std::string title_l = lower_u8(en[di].title + " " + en[di].path);
             float tboost = 0;
             for (auto &tm : terms) if (count_ci(title_l, tm.s) > 0) tboost += 2.5f * tm.w;
-            std::vector<std::pair<int, int>> chunks;
-            split_chunks(plain, chunks);
-            for (auto &ch : chunks) {
-                std::string piece = plain.substr(ch.first, ch.second);
-                float sc = 0;
-                for (auto &tm : terms) {
-                    int tf = count_ci(piece, tm.s);
-                    if (tf > 0) sc += tm.w * (1.0f + logf((float)tf + 1.0f));
+            std::string acc;
+            stream_note_lines(en[di].path, [&](const std::string &line) -> bool {
+                if (line.empty()) {
+                    if (!acc.empty() && acc.back() != '\n') acc += '\n';
+                } else {
+                    acc += line;
+                    acc += '\n';
                 }
-                if (sc <= 0) continue;
-                sc += tboost;
-                Cand c{sc, (int)di, ch.first, ch.second};
-                if (top.size() < kKeep) top.push_back(c);
-                else {
-                    size_t mi = 0;
-                    for (size_t k = 1; k < top.size(); k++) if (top[k].score < top[mi].score) mi = k;
-                    if (sc > top[mi].score) top[mi] = c;
+                while (acc.size() >= 560) {
+                    size_t cut = acc.rfind('\n', 560);
+                    if (cut == std::string::npos || cut < 160) {
+                        cut = 560;
+                        while (cut > 0 && ((unsigned char)acc[cut] & 0xC0) == 0x80) cut--;
+                    } else {
+                        cut += 1;
+                    }
+                    if (cut == 0) break;
+                    std::string piece = acc.substr(0, cut);
+                    acc.erase(0, cut);
+                    consider((int)di, piece, tboost);
                 }
-            }
+                return true;
+            });
+            if (!acc.empty()) consider((int)di, acc, tboost);
         }
     }
     std::sort(top.begin(), top.end(), [](const Cand &a, const Cand &b) { return a.score > b.score; });
@@ -690,20 +815,11 @@ std::string kb_build_context(const std::string &query, size_t maxBytes,
     int chosen = 0;
     int per_doc[KB_MAX_DOCS];
     for (int k = 0; k < KB_MAX_DOCS; k++) per_doc[k] = 0;
-    int last_doc = -1;
-    std::string last_plain;
     for (auto &c : top) {
         if (chosen >= 4) break;
         if (c.doc >= (int)en.size()) continue;
         if (per_doc[c.doc] >= kMaxPerDoc) continue;
-        if (last_doc != c.doc) {
-            std::string raw;
-            if (!kb_read(en[c.doc].path, raw)) continue;
-            last_plain = md_plain(raw);
-            last_doc = c.doc;
-        }
-        if (c.start < 0 || c.start >= (int)last_plain.size()) continue;
-        std::string piece = trim(last_plain.substr(c.start, std::min<int>(c.len, (int)last_plain.size() - c.start)));
+        std::string piece = trim(c.text);
         if (piece.empty()) continue;
         std::string header = "\n（片段 " + std::to_string(chosen + 1) + " · 来源：" + en[c.doc].title + "）\n";
         size_t room = maxBytes > used_bytes + header.size() ? maxBytes - used_bytes - header.size() : 0;

@@ -147,11 +147,97 @@ struct SseCtx {
     bool got_content = false;
 };
 
+static bool s_in_think = false;   /* inside a <think>...</think> block */
+static bool s_vis_started = false; /* visible characters already emitted */
+static std::string s_hold;         /* partial tag held across chunks */
+
+static void emit_visible(const std::string &v) {
+    if (v.empty()) return;
+    if (!s_vis_started) {
+        size_t k = 0;
+        while (k < v.size() && (v[k] == ' ' || v[k] == '\n' || v[k] == '\r' || v[k] == '\t')) k++;
+        if (k >= v.size()) return;
+        s_vis_started = true;
+        s_pending += v.substr(k);
+        s_full += v.substr(k);
+        return;
+    }
+    s_pending += v;
+    s_full += v;
+}
+
+/* MiniMax M2.x puts its chain of thought inside <think>...</think> in the
+ * content stream unless reasoning_split is honoured.  Strip those blocks so
+ * they neither eat the token budget on screen nor reach the chat history.
+ * Tags may be split across SSE chunks, so hold a partial suffix. */
+static const char THINK_OPEN[] = "<think>";
+static const char THINK_CLOSE[] = "</think>";
+
 static void push_delta(const std::string &t) {
     if (t.empty()) return;
     std::lock_guard<std::mutex> lk(s_mtx);
-    s_pending += t;
-    s_full += t;
+    std::string w = s_hold + t;
+    s_hold.clear();
+    const size_t OL = sizeof(THINK_OPEN) - 1, CL = sizeof(THINK_CLOSE) - 1;
+    while (!w.empty()) {
+        if (s_in_think) {
+            size_t e = w.find(THINK_CLOSE);
+            if (e == std::string::npos) {
+                if (w.size() > CL - 1) w.erase(0, w.size() - (CL - 1));
+                break;
+            }
+            w.erase(0, e + CL);
+            s_in_think = false;
+            continue;
+        }
+        size_t s = w.find(THINK_OPEN);
+        if (s != std::string::npos) {
+            emit_visible(w.substr(0, s));
+            w.erase(0, s + OL);
+            s_in_think = true;
+            continue;
+        }
+        size_t keep = 0;
+        for (size_t k = OL - 1; k >= 1; k--) {
+            if (w.size() >= k && w.compare(w.size() - k, k, THINK_OPEN, 0, k) == 0) { keep = k; break; }
+        }
+        emit_visible(w.substr(0, w.size() - keep));
+        w = keep ? w.substr(w.size() - keep) : std::string();
+        break;
+    }
+    s_hold = w;
+}
+
+/* End of stream: release held bytes (dropped if still inside an open think block). */
+static void flush_think_filter() {
+    std::lock_guard<std::mutex> lk(s_mtx);
+    if (!s_in_think && !s_hold.empty()) emit_visible(s_hold);
+    s_hold.clear();
+    s_in_think = false;
+}
+
+std::string ai_strip_think(const std::string &in) {
+    bool in_think = false;
+    std::string out;
+    size_t i = 0;
+    const size_t OL = sizeof(THINK_OPEN) - 1, CL = sizeof(THINK_CLOSE) - 1;
+    while (i < in.size()) {
+        if (in_think) {
+            size_t e = in.find(THINK_CLOSE, i);
+            if (e == std::string::npos) break;
+            i = e + CL;
+            in_think = false;
+        } else {
+            size_t s = in.find(THINK_OPEN, i);
+            if (s == std::string::npos) { out += in.substr(i); break; }
+            out += in.substr(i, s - i);
+            i = s + OL;
+            in_think = true;
+        }
+    }
+    size_t k = 0;
+    while (k < out.size() && (out[k] == ' ' || out[k] == '\n' || out[k] == '\r' || out[k] == '\t')) k++;
+    return out.substr(k);
 }
 
 static void process_sse_line(SseCtx *ctx, std::string line) {
@@ -234,7 +320,7 @@ static void ai_worker(void *arg) {
     esp_http_client_config_t hc = {};
     hc.url = url.c_str();
     hc.method = HTTP_METHOD_POST;
-    hc.timeout_ms = 60000;
+    hc.timeout_ms = 90000;
     hc.buffer_size = 1024;
     hc.buffer_size_tx = 1024;
     hc.crt_bundle_attach = esp_crt_bundle_attach;
@@ -259,8 +345,9 @@ static void ai_worker(void *arg) {
     esp_http_client_set_post_field(client, job->body.c_str(), (int)job->body.size());
 
     esp_err_t err = esp_http_client_perform(client);
-    /* flush trailing line */
+    /* flush trailing line + any bytes held by the <think> filter */
     if (!ctx.line.empty()) { process_sse_line(&ctx, ctx.line); ctx.line.clear(); }
+    flush_think_filter();
     int status = esp_http_client_get_status_code(client);
     if (s_cancel) {
         std::lock_guard<std::mutex> lk(s_mtx);
@@ -300,6 +387,11 @@ static void ai_worker(void *arg) {
         else if (s_full.empty()) { s_err = "空响应"; s_state = AI_ERROR; }
         else s_state = AI_DONE;
     }
+    {
+        std::lock_guard<std::mutex> lk(s_mtx);
+        ESP_LOGI(TAG, "ai result err=%s status=%d full=%u errmsg=%s", esp_err_to_name(err), status,
+                 (unsigned)s_full.size(), s_err.c_str());
+    }
     esp_http_client_cleanup(client);
     delete job;
     s_job = NULL;
@@ -321,7 +413,11 @@ bool ai_chat_start(const AiConfig &cfg, const std::string &system_prompt,
     Json body = Json::make_obj();
     body.set("model", Json::make_str(cfg.model));
     body.set("stream", Json::make_bool(true));
-    body.set("max_tokens", Json::make_num(512));
+    /* MiniMax M2.5 thinks by default: reasoning tokens share max_tokens with
+     * the answer, and the docs recommend >= 2048 for thinking models.
+     * reasoning_split moves the reasoning out of content into reasoning_details. */
+    body.set("max_tokens", Json::make_num(2048));
+    body.set("reasoning_split", Json::make_bool(true));
     Json msgs = Json::make_arr();
     {
         Json sm = Json::make_obj();
@@ -342,6 +438,9 @@ bool ai_chat_start(const AiConfig &cfg, const std::string &system_prompt,
         s_pending.clear();
         s_full.clear();
         s_err.clear();
+        s_hold.clear();
+        s_in_think = false;
+        s_vis_started = false;
     }
     s_cancel = false;
     s_job = job;

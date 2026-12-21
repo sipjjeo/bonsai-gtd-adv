@@ -83,9 +83,9 @@ static int g_aicfg_sel = 0;
 static std::vector<KbDoc> g_kb_docs;
 static int g_kb_sel = 0, g_kb_top = 0;
 static std::string g_kb_cur;      /* vault-relative path of the open note */
-static std::string g_kb_raw;      /* raw markdown */
-static std::string g_kb_plain;    /* rendered plain text for the reader */
-static int g_kb_scroll = 0;
+static std::string g_kb_raw;      /* raw markdown of the note being edited (<= 8KB) */
+static int g_kb_page = 0;         /* reader page index (streamed, no whole-note buffer) */
+static int g_kb_pages = 1;        /* reader page count of the open note */
 static std::string g_kb_edit_buf;
 static lv_obj_t *g_kb_scroll_cont = NULL;
 static int g_kb_imp_seen = 0;
@@ -630,7 +630,8 @@ static std::string human_bytes(int b) {
 }
 
 static void build_home(lv_obj_t *scr) {
-    kb_reload();
+    /* NOTE: g_kb_docs is kept in sync by kb_reload() on every mutation / import;
+     * do not rescan 100+ files on every home repaint (heap churn + fragmentation). */
     topbar(scr, "Bonsai GTD", net_bar_text().c_str(), P->mut);
 
     int open_n = 0, doing_n = 0, done_n = 0;
@@ -725,7 +726,15 @@ static void build_kb_list(lv_obj_t *scr) {
 }
 
 static void build_kb_read(lv_obj_t *scr) {
-    std::string title = md_title(g_kb_raw, g_kb_cur);
+    std::string title;
+    for (auto &d : g_kb_docs) if (d.path == g_kb_cur) { title = d.title; break; }
+    if (title.empty()) {
+        title = g_kb_cur;
+        size_t sl = title.rfind('/');
+        if (sl != std::string::npos) title = title.substr(sl + 1);
+        size_t dot = title.rfind('.');
+        if (dot != std::string::npos) title = title.substr(0, dot);
+    }
     bool en = kb_is_enabled(g_kb_cur);
     std::string tl = std::string("‹ ") + title;
     topbar(scr, tl.c_str(), en ? "E 编辑" : "已停用", en ? P->accent : P->warn);
@@ -740,13 +749,27 @@ static void build_kb_read(lv_obj_t *scr) {
     lv_obj_set_style_pad_right(cont, 8, 0);
     lv_obj_set_style_pad_top(cont, 4, 0);
     lv_obj_set_style_pad_bottom(cont, 8, 0);
-    lv_obj_add_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_scroll_dir(cont, LV_DIR_VER);
+    lv_obj_remove_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* path + divider + plain text */
-    static const char *divider = "────────────";
-    std::string body = g_kb_cur + "\n" + divider + "\n" + (g_kb_plain.empty() ? "（空笔记，按 E 编辑）" : g_kb_plain);
+    /* Paged, streamed reader: only the visible page (~5 short lines) is ever
+     * put into an LVGL label, so 48KB notes no longer exhaust the heap. */
+    int lh = lv_font_get_line_height(&font_cn_11) + 2;
+    int lpp = (98 - 4 - 8) / lh;
+    if (lpp < 1) lpp = 1;
+    std::vector<std::string> lines;
+    int total = kb_stream_lines(g_kb_cur, g_kb_page * lpp, lpp, &lines);
+    g_kb_pages = (total + lpp - 1) / lpp;
+    if (g_kb_pages < 1) g_kb_pages = 1;
+    if (g_kb_page > g_kb_pages - 1) {
+        g_kb_page = g_kb_pages - 1;
+        total = kb_stream_lines(g_kb_cur, g_kb_page * lpp, lpp, &lines);
+    }
+    if (g_kb_page < 0) g_kb_page = 0;
+    std::string body;
+    if (total == 0) body = "（空笔记，按 E 编辑）";
+    else {
+        for (auto &ln : lines) { body += ln; body += "\n"; }
+    }
     lv_obj_t *l = lv_label_create(cont);
     lv_label_set_text(l, body.c_str());
     lv_obj_set_style_text_font(l, &font_cn_11, 0);
@@ -755,14 +778,11 @@ static void build_kb_read(lv_obj_t *scr) {
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_line_space(l, 2, 0);
     lv_obj_update_layout(cont);
-    int max_scroll = lv_obj_get_scroll_bottom(cont) + lv_obj_get_scroll_y(cont);
-    if (g_kb_scroll > max_scroll) g_kb_scroll = max_scroll;
-    if (g_kb_scroll < 0) g_kb_scroll = 0;
-    lv_obj_scroll_to_y(cont, g_kb_scroll, LV_ANIM_OFF);
-    g_kb_scroll_cont = cont;
-    int pct = max_scroll > 0 ? (g_kb_scroll * 100 / max_scroll) : 100;
-    char hint[80];
-    snprintf(hint, sizeof hint, "` 返回 · ;. 滚动 · E 改 · T 启停 · %d%%", pct);
+    char hint[96];
+    if (g_kb_pages > 1)
+        snprintf(hint, sizeof hint, "` 返回 · ;. 翻页 · E 改 · T 启停 · %d/%d", g_kb_page + 1, g_kb_pages);
+    else
+        snprintf(hint, sizeof hint, "` 返回 · E 改 · T 启停 · 100%%");
     footer_hint(scr, hint);
 }
 
@@ -826,7 +846,7 @@ static void build_aicfg(lv_obj_t *scr) {
     topbar(scr, "AI 配置", "兼容 OpenAI 接口", P->mut);
     const char *names[3] = {"API 地址", "模型", "API Key"};
     std::string url = store.getSetting("ai_url", "https://api.minimaxi.com/v1");
-    std::string model = store.getSetting("ai_model", "MiniMax-Text-01");
+    std::string model = store.getSetting("ai_model", "MiniMax-M2.5");
     std::string key = store.getSetting("ai_key", "");
     std::string vals[3] = {url, model, key.empty() ? "未配置" : "••••••（已设置）"};
     for (int i = 0; i < 3; i++) {
@@ -867,7 +887,7 @@ static void build_input(lv_obj_t *scr) {
     case IN_WIFI_SSID: hint = "输入 Wi-Fi 名称（2.4GHz），Enter 下一步"; break;
     case IN_WIFI_PASS: hint = "密码仅存本机 · Enter 保存并连接"; break;
     case IN_AI_URL: hint = "OpenAI 兼容的 /v1 地址"; break;
-    case IN_AI_MODEL: hint = "模型名，如 MiniMax-Text-01 / deepseek-chat"; break;
+    case IN_AI_MODEL: hint = "模型名，如 MiniMax-M2.5 / deepseek-chat"; break;
     case IN_AI_KEY: hint = "API Key，仅保存在本机 Flash"; break;
     default: break;
     }
@@ -1222,7 +1242,7 @@ static void open_input(int kind, int return_screen) {
         break;
     case IN_AI_MODEL:
         g_input_title = "模型";
-        g_input_buf = store.getSetting("ai_model", "MiniMax-Text-01");
+        g_input_buf = store.getSetting("ai_model", "MiniMax-M2.5");
         break;
     case IN_AI_KEY:
         g_input_title = "API Key";
@@ -1349,23 +1369,23 @@ static void kb_open_list() {
 }
 
 static void kb_open_read(const std::string &rel) {
+    if (kb_file_size(rel) < 0) { toast("读取失败"); return; }
     g_kb_cur = rel;
-    g_kb_raw.clear();
-    g_kb_plain.clear();
-    if (!kb_read(rel, g_kb_raw)) { toast("读取失败"); return; }
-    g_kb_plain = md_plain(g_kb_raw);
-    g_kb_scroll = 0;
+    g_kb_page = 0;
+    g_kb_pages = 1;
     g_screen = SC_KB_READ;
     rebuild_ui();
 }
 
 static void kb_open_edit(const std::string &rel) {
-    g_kb_cur = rel;
-    if (!kb_read(rel, g_kb_raw)) { toast("读取失败"); return; }
-    if (g_kb_raw.size() > KB_MAX_EDIT) {
+    long sz = kb_file_size(rel);
+    if (sz < 0) { toast("读取失败"); return; }
+    if (sz > KB_MAX_EDIT) {
         toast("笔记超过 8KB，设备上暂不支持编辑");
         return;
     }
+    g_kb_cur = rel;
+    if (!kb_read(rel, g_kb_raw)) { toast("读取失败"); return; }
     g_kb_edit_buf = g_kb_raw;
     ime.clear();
     g_screen = SC_KB_EDIT;
@@ -1377,8 +1397,7 @@ static void kb_save_edit() {
     std::string err;
     if (kb_write(g_kb_cur, g_kb_edit_buf, &err)) {
         g_kb_raw = g_kb_edit_buf;
-        g_kb_plain = md_plain(g_kb_raw);
-        g_kb_scroll = 0;
+        g_kb_page = 0;
         kb_reload();
         toast("已保存");
         g_screen = SC_KB_READ;
@@ -1409,6 +1428,8 @@ static void ai_enter_screen() {
     kb_reload();
     g_screen = SC_AI;
     g_ai_msgs = store.loadChat(6);
+    for (auto &m : g_ai_msgs)
+        if (m.role == "assistant") m.content = ai_strip_think(m.content);
     g_ai_draft.clear();
     g_ai_streaming = false;
     ime.clear();
@@ -1442,6 +1463,7 @@ static void ai_send() {
     g_ai_msgs = store.loadChat(6);
     std::vector<std::pair<std::string, std::string>> history;
     for (auto &m : g_ai_msgs) {
+        if (m.role == "assistant") m.content = ai_strip_think(m.content);
         if (m.role == "user" || m.role == "assistant") history.push_back({m.role, m.content});
     }
 
@@ -1452,6 +1474,7 @@ static void ai_send() {
         std::vector<std::string> kb_used;
         bool kb_found = false;
         kb_ctx = kb_build_context(question, 3000, &kb_used, &kb_found);
+        ESP_LOGI(TAG, "kb ctx bytes=%u pages=%d", (unsigned)kb_ctx.size(), (int)kb_used.size());
         if (!kb_ctx.empty()) {
             if (kb_found) {
                 kb_note = "知识库：引用 " + std::to_string(kb_used.size()) + " 篇（";
@@ -1472,7 +1495,7 @@ static void ai_send() {
 
     AiConfig cfg;
     cfg.base_url = store.getSetting("ai_url", "https://api.minimaxi.com/v1");
-    cfg.model = store.getSetting("ai_model", "MiniMax-Text-01");
+    cfg.model = store.getSetting("ai_model", "MiniMax-M2.5");
     cfg.api_key = store.getSetting("ai_key", "");
     g_ai_draft.clear();
     ime.clear();
@@ -1758,10 +1781,8 @@ static void app_handle_key(KeyEvent ev) {
         break;
     }
     case SC_KB_READ: {
-        if (ev.sym == K_UP) { g_kb_scroll -= 36; if (g_kb_scroll < 0) g_kb_scroll = 0; rebuild_ui(); }
-        else if (ev.sym == K_DOWN) { g_kb_scroll += 36; rebuild_ui(); }
-        else if (ev.sym == K_LEFT) { g_kb_scroll -= 78; if (g_kb_scroll < 0) g_kb_scroll = 0; rebuild_ui(); }
-        else if (ev.sym == K_RIGHT) { g_kb_scroll += 78; rebuild_ui(); }
+        if (ev.sym == K_UP || ev.sym == K_LEFT) { if (g_kb_page > 0) { g_kb_page--; rebuild_ui(); } }
+        else if (ev.sym == K_DOWN || ev.sym == K_RIGHT) { if (g_kb_page + 1 < g_kb_pages) { g_kb_page++; rebuild_ui(); } }
         else if (ev.sym == K_ENTER || cmd_key(ev, 'e')) kb_open_edit(g_kb_cur);
         else if (cmd_key(ev, 't')) {
             bool en = !kb_is_enabled(g_kb_cur);
@@ -1930,6 +1951,7 @@ static void kb_serial_recv(void) {
     }
     if (ok) {
         printf("#KBOK %ld %s\n", s_put_total, s_put_rel.c_str());
+        kb_reload();
     } else {
         remove(s_put_tmp.c_str());
         printf("#KBERR recv_failed %s\n", s_put_rel.c_str());
@@ -1968,9 +1990,26 @@ static void diag_command(const char *cmd) {
     if (strcmp(cmd, "shot") == 0) {
         diag_send_shot();
     } else if (strcmp(cmd, "state") == 0) {
-        ESP_LOGI(TAG, "diag: screen=%d sel=%d top=%d detail_field=%d edit_field=%d edit_text=%d settings_sel=%d home_sel=%d aicfg_sel=%d input_kind=%d kb_sel=%d kb_docs=%d",
+        ESP_LOGI(TAG, "diag: screen=%d sel=%d top=%d detail_field=%d edit_field=%d edit_text=%d settings_sel=%d home_sel=%d aicfg_sel=%d input_kind=%d kb_sel=%d kb_docs=%d kb_page=%d kb_pages=%d",
                  g_screen, g_sel, g_top, g_detail_field, g_edit_field, (int)g_edit_text_mode,
-                 g_settings_sel, g_home_sel, g_aicfg_sel, g_input_kind, g_kb_sel, (int)g_kb_docs.size());
+                 g_settings_sel, g_home_sel, g_aicfg_sel, g_input_kind, g_kb_sel, (int)g_kb_docs.size(), g_kb_page, g_kb_pages);
+    } else if (strcmp(cmd, "mem") == 0) {
+        printf("#MEM free=%lu min=%lu largest=%lu\n",
+               (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+               (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+               (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        fflush(stdout);
+    } else if (strcmp(cmd, "chat") == 0) {
+        int n = (int)store.chat.size();
+        printf("#CHAT %d\n", n);
+        int from = n > 14 ? n - 14 : 0;
+        for (int i = from; i < n; i++) {
+            std::string c = store.chat[i].content;
+            for (auto &ch : c) if (ch == '\n' || ch == '\r') ch = ' ';
+            printf("#MSG %s %s\n", store.chat[i].role.c_str(), c.substr(0, 600).c_str());
+        }
+        printf("#CHATEND\n");
+        fflush(stdout);
     } else if (strcmp(cmd, "rebuild") == 0) {
         rebuild_ui();
     } else if (strcmp(cmd, "kbdinfo") == 0) {
@@ -1992,6 +2031,11 @@ static void diag_command(const char *cmd) {
         std::string one = replace_all(ctx, "\n", " | ");
         printf("#KBC %s\n", one.substr(0, 1200).c_str());
         fflush(stdout);
+    } else if (strncmp(cmd, "aiask ", 6) == 0) {
+        /* diag: send a question through the real AI path (same as typing + Enter) */
+        if (g_screen != SC_AI) ai_enter_screen();
+        g_ai_draft = cmd + 6;
+        ai_send();
     } else if (strncmp(cmd, "kbput ", 6) == 0) {
         kb_serial_put_cmd(cmd + 6);
     } else if (strncmp(cmd, "k ", 2) == 0) {
@@ -2155,6 +2199,8 @@ void app_loop_once(void) {
             }
         } else if (st == AI_DONE || st == AI_ERROR) {
             g_ai_streaming = false;
+            ESP_LOGI(TAG, "ai finish st=%d len=%u", st,
+                     (unsigned)(g_ai_msgs.empty() ? 0 : g_ai_msgs.back().content.size()));
             if (st == AI_DONE) {
                 if (!g_ai_msgs.empty() && g_ai_msgs.back().role == "assistant")
                     store.addChat("assistant", g_ai_msgs.back().content);

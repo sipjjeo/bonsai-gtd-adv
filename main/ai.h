@@ -31,5 +31,6 @@ int ai_state(void);
 /* Move newly received tokens into out; returns true if any were appended. */
 bool ai_take_delta(std::string &out);
 std::string ai_error(void);
+std::string ai_strip_think(const std::string &in);
 /* Full assistant text accumulated so far for the current/last request. */
 std::string ai_full_text(void);
