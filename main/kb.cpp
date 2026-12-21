@@ -202,6 +202,12 @@ static bool md_convert_line(const std::string &line0, bool &in_code, bool &prev_
     out_line.clear();
     std::string line = line0;
     if (!line.empty() && line.back() == '\r') line.pop_back();
+    /* Obsidian notes often carry NBSP / zero-width / BOM characters pasted from
+     * the web; they have no glyph and would show as tofu boxes, so normalise. */
+    line = replace_all(line, "\xC2\xA0", " ");          /* U+00A0 NBSP */
+    line = replace_all(line, "\xE2\x80\x8B", "");       /* U+200B zero-width space */
+    line = replace_all(line, "\xEF\xBB\xBF", "");       /* U+FEFF BOM */
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     std::string t = trim(line);
     if (starts_with(t, "```") || starts_with(t, "~~~")) { in_code = !in_code; return false; }
     if (in_code) {
@@ -524,18 +530,22 @@ static bool stream_note_lines(const std::string &rel, F cb) {
  * rules as md_plain) without ever holding the whole note in RAM.  Lines wider
  * than ~200px are hard-wrapped.  Counts every display line and appends the
  * lines in [first, first+count) to *out.  Returns the total display line count. */
-int kb_stream_lines(const std::string &rel, int first, int count, std::vector<std::string> *out) {
+int kb_stream_lines(const std::string &rel, int first, int count, std::vector<std::string> *out, int px) {
     if (out) out->clear();
+    if (px < 8) px = 8;
+    if (px > 20) px = 20;
     int total = 0;
     stream_note_lines(rel, [&](const std::string &text) -> bool {
         if (text.empty()) return true;
-        const int kMaxW = 200;                  /* px, conservative vs 224 label width */
+        const int kMaxW = 208;                  /* px, conservative vs 224 label width */
+        const int kCjkW = px;                   /* full-width glyph incl. emoji */
+        const int kAscW = px / 2 + 1;           /* ASCII/Latin half-width */
         std::string cur;
         int w = 0;
         size_t i = 0;
         while (i < text.size()) {
             size_t n = u8next(text, i);
-            int cw = (n - i == 1) ? 6 : 11;
+            int cw = (n - i == 1) ? kAscW : kCjkW;
             if (!cur.empty() && w + cw > kMaxW) {
                 if (out && total >= first && total < first + count) out->push_back(cur);
                 total++;

@@ -753,16 +753,18 @@ static void build_kb_read(lv_obj_t *scr) {
 
     /* Paged, streamed reader: only the visible page (~5 short lines) is ever
      * put into an LVGL label, so 48KB notes no longer exhaust the heap. */
-    int lh = lv_font_get_line_height(&font_cn_11) + 2;
+    const lv_font_t *fb = font_body();   /* same body font/size as the GTD screens */
+    int px = font_px();
+    int lh = fb->line_height + 2;
     int lpp = (98 - 4 - 8) / lh;
     if (lpp < 1) lpp = 1;
     std::vector<std::string> lines;
-    int total = kb_stream_lines(g_kb_cur, g_kb_page * lpp, lpp, &lines);
+    int total = kb_stream_lines(g_kb_cur, g_kb_page * lpp, lpp, &lines, px);
     g_kb_pages = (total + lpp - 1) / lpp;
     if (g_kb_pages < 1) g_kb_pages = 1;
     if (g_kb_page > g_kb_pages - 1) {
         g_kb_page = g_kb_pages - 1;
-        total = kb_stream_lines(g_kb_cur, g_kb_page * lpp, lpp, &lines);
+        total = kb_stream_lines(g_kb_cur, g_kb_page * lpp, lpp, &lines, px);
     }
     if (g_kb_page < 0) g_kb_page = 0;
     std::string body;
@@ -772,7 +774,7 @@ static void build_kb_read(lv_obj_t *scr) {
     }
     lv_obj_t *l = lv_label_create(cont);
     lv_label_set_text(l, body.c_str());
-    lv_obj_set_style_text_font(l, &font_cn_11, 0);
+    lv_obj_set_style_text_font(l, fb, 0);
     lv_obj_set_style_text_color(l, lv_color_hex(P->ink), 0);
     lv_obj_set_width(l, 224);
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
@@ -805,7 +807,7 @@ static void build_kb_edit(lv_obj_t *scr) {
     std::string on = g_kb_edit_buf + "▌";
     lv_obj_t *l = lv_label_create(cont);
     lv_label_set_text(l, (g_ai_blink_on ? on : g_kb_edit_buf).c_str());
-    lv_obj_set_style_text_font(l, &font_cn_11, 0);
+    lv_obj_set_style_text_font(l, font_body(), 0);
     lv_obj_set_style_text_color(l, lv_color_hex(P->ink), 0);
     lv_obj_set_width(l, 224);
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);

@@ -41,7 +41,8 @@ long kb_file_size(const std::string &rel);
  * display lines (max ~200px wide) with the same Markdown rules as md_plain().
  * Counts all display lines and appends lines [first, first+count) to *out.
  * Returns the total number of display lines. */
-int kb_stream_lines(const std::string &rel, int first, int count, std::vector<std::string> *out);
+/* px: body font size in px (matches the GTD font setting); used for wrap width. */
+int kb_stream_lines(const std::string &rel, int first, int count, std::vector<std::string> *out, int px = 11);
 bool kb_write(const std::string &rel, const std::string &content, std::string *err = nullptr);
 bool kb_delete(const std::string &rel);
 bool kb_set_enabled(const std::string &rel, bool enabled);
