@@ -211,6 +211,29 @@ python -m esptool --chip esp32s3 merge_bin -o build/bonsai_adv_full.bin \
 
 `CONFIG_LV_BUILD_EXAMPLES=n` / `CONFIG_LV_BUILD_DEMOS=n` 已写进 `sdkconfig.defaults`；`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` 提供串口日志与 diag 控制台。
 
+### 📟 初代 Cardputer v1.1 固件（同一套源码，换一个键盘驱动）
+
+Cardputer v1.0 / v1.1 与 Cardputer ADV 屏幕完全同款（ST7789V2 240×135，SPI：SCLK 36 / MOSI 35 / DC 34 / CS 37 / RST 33 / BL 38）、电池 ADC 同为 GPIO10，**唯一硬件差异是键盘**：ADV 用 I2C 的 TCA8418 控制器，初代 Cardputer 是 3×7 GPIO 扫描矩阵（74HC138：选择线 GPIO 8/9/11，读回线 GPIO 13/15/3/4/5/6/7，内上拉低有效）。
+
+工程用 CMake 变量 `KB_BOARD` 选择键盘驱动（默认 `adv`，输出文件名不变，不会影响 ADV 构建）：
+
+```bash
+# 初代 Cardputer v1.0 / v1.1：建议单独一个 build 目录，避免和 ADV 构建产物混在一起
+idf.py -B build_v11 -DKB_BOARD=v11 set-target esp32s3
+idf.py -B build_v11 -DKB_BOARD=v11 build
+# 合并镜像（0x0 直刷，和 ADV 一样）
+python -m esptool --chip esp32s3 merge_bin -o build_v11/bonsai_v11_full.bin \
+  --flash_mode dio --flash_freq 80m --flash_size 8MB \
+  0x0 build_v11/bootloader/bootloader.bin \
+  0x8000 build_v11/partition_table/partition-table.bin \
+  0x10000 build_v11/bonsaigt_adv.bin
+```
+
+- `KB_BOARD=v11` 时编译 `main/kbd_matrix.c`（IO 矩阵扫描），并在“关于”页顶栏显示 `V1.1`；默认 `adv` 仍编译 `main/kbd.c`（TCA8418）。
+- 键位布局与 ADV 的 4×14 矩阵完全相同：直接按 `;` `,` `.` `/` 就是上/左/下/右，`` ` `` 是返回/Esc，Backspace 返回，Enter 确认，不需要 Fn 组合键。
+- 刷写地址与 ADV 固件相同（app 在 `0x10000`），但**两者硬件键盘不同，请不要把 ADV 的 bin 刷进初代 Cardputer，反之亦然**。
+
+
 - 📏 当前 app 镜像：2,502,464 B（含知识库与导入网页），factory 5MB 分区占约 48%。
 - 🧪 可选：`main/app.cpp` 里留了 USB 串口 diag 控制台（`k <sym> [mods]` 注入按键、`shot` 导出 240×135 渲染缓冲十六进制、`state` 打印界面状态、`rebuild` 重绘），方便无真机手测时做自动巡检；量产可删掉 `app_loop_once()` 开头的 `diag_poll()` 调用。
 

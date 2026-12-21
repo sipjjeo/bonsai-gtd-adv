@@ -21,7 +21,7 @@ static std::string s_last = "none";
 static const char kPage[] = R"HTML(<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bonsai GTD · 知识库导入</title>
 <style>body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#f6f4ef;color:#222}main{max-width:680px;margin:0 auto;padding:22px}h1{font-size:21px;margin:0 0 6px}button{font-size:15px;padding:10px 16px;border-radius:8px;border:0;background:#3f7b6b;color:#fff;cursor:pointer;margin:4px 8px 4px 0}button:disabled{opacity:.5}.card{background:#fff;border:1px solid #e2ddd2;border-radius:12px;padding:14px 18px;margin-top:14px}#log{margin-top:14px;font-size:13px;max-height:300px;overflow:auto;background:#fff;border:1px solid #e2ddd2;border-radius:8px;padding:10px;white-space:pre-wrap}.ok{color:#2a7a4b}.err{color:#b33}.muted{font-size:13px;color:#666}code{background:#eee;padding:1px 4px;border-radius:4px}</style></head><body><main>
 <h1>🌱 Bonsai GTD · Obsidian 知识库导入</h1>
-<p class="muted">把整个 Obsidian 库或单个笔记上传到 Cardputer ADV。只上传 <b>.md / .markdown / .txt</b>（≤48KB），自动跳过 <code>.obsidian</code>、<code>.trash</code> 等隐藏目录和图片附件。同名笔记会覆盖设备上的旧版本。</p>
+<p class="muted">把整个 Obsidian 库或单个笔记上传到 Cardputer（ADV / v1.1 通用）。只上传 <b>.md / .markdown / .txt</b>（≤48KB），自动跳过 <code>.obsidian</code>、<code>.trash</code> 等隐藏目录和图片附件。同名笔记会覆盖设备上的旧版本。</p>
 <div class="card"><p><b>方式一：选择整个 Obsidian 库文件夹（推荐）</b></p>
 <input id="dir" type="file" webkitdirectory multiple style="display:none"><button id="b1" onclick="dir.click()">选择库文件夹</button>
 <p><b>方式二：选择若干 .md 文件</b></p>

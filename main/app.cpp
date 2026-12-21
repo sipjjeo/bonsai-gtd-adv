@@ -1125,9 +1125,17 @@ static void build_ai(lv_obj_t *scr) {
 }
 
 static void build_about(lv_obj_t *scr) {
+#ifdef KB_BOARD_V11
+    topbar(scr, "关于 Bonsai GTD", "V1.1", P->accent);
+#else
     topbar(scr, "关于 Bonsai GTD", "ADV", P->accent);
+#endif
     const char *lines =
+#ifdef KB_BOARD_V11
+        "Bonsai GTD · Cardputer V1.1 原生版\n"
+#else
         "Bonsai GTD · Cardputer ADV 原生版\n"
+#endif
         "ESP32-S3FN8 · 8MB Flash · 512KB SRAM\n"
         "主页：,/ 选 · Enter 进 · N 新建 · S 设置\n"
         "任务：;. 上下 · Enter 详情 · Tab 视图 · E 改\n"
@@ -2288,7 +2296,11 @@ static void update_stream_label() {
 
 /* ============================== init / loop ============================== */
 void app_init(void) {
+#ifdef KB_BOARD_V11
+    ESP_LOGI(TAG, "Bonsai GTD (Cardputer v1.1) starting");
+#else
     ESP_LOGI(TAG, "Bonsai GTD ADV starting");
+#endif
 
     display_init();
     kbd_init();
