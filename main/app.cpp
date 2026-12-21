@@ -17,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <cmath>
 #include <cstdio>
 
 #include "esp_log.h"
@@ -39,7 +40,7 @@ static const char *TAG = "app";
 
 /* ============================== state ============================== */
 enum Screen { SC_LIST = 0, SC_DETAIL, SC_EDIT, SC_AI, SC_SETTINGS, SC_HOME, SC_AICFG, SC_INPUT, SC_ABOUT,
-              SC_KB, SC_KB_READ, SC_KB_EDIT, SC_KB_IMP };
+              SC_KB, SC_KB_READ, SC_KB_EDIT, SC_KB_IMP, SC_KB_GRAPH };
 enum InputKind { IN_NONE = 0, IN_WIFI_SSID, IN_WIFI_PASS, IN_AI_URL, IN_AI_MODEL, IN_AI_KEY, IN_KB_TITLE };
 
 static Store store;
@@ -89,9 +90,20 @@ static int g_kb_pages = 1;        /* reader page count of the open note */
 static std::string g_kb_edit_buf;
 static lv_obj_t *g_kb_scroll_cont = NULL;
 static int g_kb_imp_seen = 0;
+static int g_kb_back = SC_KB;     /* where Esc in the reader returns to */
 static long long g_kb_imp_poll = 0;
 static long long g_kb_del_until = 0;
 static std::string g_kb_del_path;
+
+/* knowledge graph screen (ego network around one note) */
+static std::vector<KbEdge> g_kg_edges;      /* resolved [[wikilinks]] for the whole vault */
+static std::vector<int> g_kg_deg;           /* degree per doc */
+static std::vector<int> g_kg_nb;            /* neighbours of g_kg_focus (doc indices) */
+static std::vector<char> g_kg_dir;          /* '>' out, '<' in, '=' mutual */
+static int g_kg_focus = 0;                  /* centre doc index */
+static int g_kg_sel = 0, g_kg_top = 0;      /* selection in the neighbour list */
+static int g_kg_back = SC_KB;               /* screen to return to */
+static lv_point_precise_t g_kg_pts[16][2];  /* line geometry kept alive for lv_line */
 
 /* single-line input screen */
 static int g_input_kind = IN_NONE;
@@ -133,6 +145,8 @@ static void kb_open_list();
 static void kb_open_read(const std::string &rel);
 static void kb_open_edit(const std::string &rel);
 static void kb_save_edit();
+static void kb_open_graph(int focus_doc);
+static void kg_set_center(int idx, int prefer_doc);
 
 /* ============================== helpers ============================== */
 static int font_px() { return kFontPx[g_font_idx < 0 ? 0 : (g_font_idx > 3 ? 3 : g_font_idx)]; }
@@ -722,7 +736,7 @@ static void build_kb_list(lv_obj_t *scr) {
         lv_obj_set_style_text_align(ml, LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(ml, LV_LABEL_LONG_MODE_DOTS);
     }
-    footer_hint(scr, "` 返回 · Enter 读 · E 改 · T 启停 · I 导入");
+    footer_hint(scr, "` 返回 · Enter 读 · G 图谱 · E 改 · T 启停");
 }
 
 static void build_kb_read(lv_obj_t *scr) {
@@ -782,9 +796,9 @@ static void build_kb_read(lv_obj_t *scr) {
     lv_obj_update_layout(cont);
     char hint[96];
     if (g_kb_pages > 1)
-        snprintf(hint, sizeof hint, "` 返回 · ;. 翻页 · E 改 · T 启停 · %d/%d", g_kb_page + 1, g_kb_pages);
+        snprintf(hint, sizeof hint, "` 返回 · ;. 翻页 · G 图谱 · E 改 · T 启停 · %d/%d", g_kb_page + 1, g_kb_pages);
     else
-        snprintf(hint, sizeof hint, "` 返回 · E 改 · T 启停 · 100%%");
+        snprintf(hint, sizeof hint, "` 返回 · G 图谱 · E 改 · T 启停 · 100%%");
     footer_hint(scr, hint);
 }
 
@@ -842,6 +856,137 @@ static void build_kb_imp(lv_obj_t *scr) {
     lv_obj_t *u = label(scr, 6, 103, "USB: python tools/kb_import.py COM6 <库目录>", &font_cn_10, P->mut, 230, 13);
     lv_label_set_long_mode(u, LV_LABEL_LONG_MODE_DOTS);
     footer_hint(scr, "` 返回 · 上传完成自动刷新知识库");
+}
+
+/* ------------------------------ knowledge graph screen ------------------------------ */
+static void kg_set_center(int idx, int prefer_doc) {
+    g_kg_focus = idx;
+    g_kg_nb.clear();
+    g_kg_dir.clear();
+    for (size_t i = 0; i < g_kg_edges.size(); i++) {
+        const KbEdge &e = g_kg_edges[i];
+        if (e.from == idx) { g_kg_nb.push_back(e.to); g_kg_dir.push_back('>'); }
+    }
+    for (size_t i = 0; i < g_kg_edges.size(); i++) {
+        const KbEdge &e = g_kg_edges[i];
+        if (e.to != idx) continue;
+        bool found = false;
+        for (size_t k = 0; k < g_kg_nb.size(); k++)
+            if (g_kg_nb[k] == e.from) { g_kg_dir[k] = '='; found = true; break; }
+        if (!found) { g_kg_nb.push_back(e.from); g_kg_dir.push_back('<'); }
+    }
+    g_kg_sel = 0;
+    g_kg_top = 0;
+    if (prefer_doc >= 0)
+        for (size_t k = 0; k < g_kg_nb.size(); k++)
+            if (g_kg_nb[k] == prefer_doc) { g_kg_sel = (int)k; break; }
+    int n = (int)g_kg_nb.size();
+    if (g_kg_sel >= n) g_kg_sel = n > 0 ? n - 1 : 0;
+    if (g_kg_sel >= 6) g_kg_top = g_kg_sel - 5;
+}
+
+static void build_kb_graph(lv_obj_t *scr) {
+    if (g_kb_docs.empty() || g_kg_focus < 0 || g_kg_focus >= (int)g_kb_docs.size()) {
+        topbar(scr, "知识图谱", "", P->mut);
+        label(scr, 8, 44, "知识库为空，请先导入笔记", &font_cn_11, P->mut, 224, 14);
+        footer_hint(scr, "` 返回");
+        return;
+    }
+    const KbDoc &fd = g_kb_docs[g_kg_focus];
+    int out_n = 0, in_n = 0;
+    for (auto &e : g_kg_edges) {
+        if (e.from == g_kg_focus) out_n++;
+        if (e.to == g_kg_focus) in_n++;
+    }
+    int nbn = (int)g_kg_nb.size();
+    std::string title = "图谱 · " + fd.title;
+    std::string right = "→" + std::to_string(out_n) + " ←" + std::to_string(in_n);
+    if (nbn > 6) right += " " + std::to_string(g_kg_sel + 1) + "/" + std::to_string(nbn);
+    topbar(scr, title.c_str(), right.c_str(), P->accent);
+
+    /* ---- left panel: neighbour list (→ outgoing, ← backlink, ↔ mutual) ---- */
+    const int kRows = 6, kRowH = 15, kTop = 23;
+    if (g_kg_sel >= nbn) g_kg_sel = nbn > 0 ? nbn - 1 : 0;
+    if (g_kg_sel < g_kg_top) g_kg_top = g_kg_sel;
+    if (g_kg_sel >= g_kg_top + kRows) g_kg_top = g_kg_sel - kRows + 1;
+    if (g_kg_top < 0) g_kg_top = 0;
+    int max_top = nbn - kRows; if (max_top < 0) max_top = 0;
+    if (g_kg_top > max_top) g_kg_top = max_top;
+
+    if (nbn == 0) {
+        label(scr, 6, 27, "这篇笔记还没有", &font_cn_10, P->mut, 96, 13);
+        label(scr, 6, 44, "[[双链]]", &font_cn_11, P->ink, 96, 14);
+        lv_obj_t *h = label(scr, 6, 64, "在别的笔记里写\n[[这篇标题]]\n就会连到这里", &font_cn_10, P->mut, 96, 44);
+        lv_label_set_long_mode(h, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_line_space(h, 2, 0);
+    } else {
+        for (int i = 0; i < kRows; i++) {
+            int idx = g_kg_top + i;
+            if (idx >= nbn) break;
+            int y = kTop + i * kRowH;
+            bool sel = idx == g_kg_sel;
+            if (sel) { box(scr, 0, y, 104, kRowH, P->tint); box(scr, 0, y, 2, kRowH, P->accent); }
+            const char *ar = g_kg_dir[idx] == '=' ? "↔" : g_kg_dir[idx] == '<' ? "←" : "→";
+            label(scr, 4, y + 1, ar, &font_cn_10, sel ? P->accent : P->mut, 12, 13);
+            const KbDoc &nd = g_kb_docs[g_kg_nb[idx]];
+            lv_obj_t *tl = label(scr, 18, y + 1, nd.title, &font_cn_11, nd.enabled ? P->ink : P->mut, 84, 14);
+            lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_DOTS);
+        }
+    }
+
+    box(scr, 105, 23, 1, 94, P->line);
+
+    /* ---- right panel: radial local graph, centre + up to 16 neighbour dots ---- */
+    const int cx = 173, cy = 68, rx = 52, ry = 27;
+    lv_obj_t *ctl = label(scr, 108, 23, fd.title, &font_cn_10, P->accent, 128, 13);
+    lv_obj_set_style_text_align(ctl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ctl, LV_LABEL_LONG_MODE_DOTS);
+
+    int ring = nbn > 16 ? 16 : nbn;
+    static const float kTau = 6.2831853f;
+    static int kRingX[16], kRingY[16];
+    for (int i = 0; i < ring; i++) {
+        float a = -1.5707963f + kTau * (float)i / (float)(ring > 1 ? ring : 1);
+        kRingX[i] = cx + (int)(rx * cosf(a));
+        kRingY[i] = cy + (int)(ry * sinf(a));
+    }
+    for (int i = 0; i < ring; i++) {
+        int nx = kRingX[i], ny = kRingY[i];
+        int ox = nx < cx ? nx : cx;
+        int oy = ny < cy ? ny : cy;
+        g_kg_pts[i][0].x = cx - ox; g_kg_pts[i][0].y = cy - oy;
+        g_kg_pts[i][1].x = nx - ox; g_kg_pts[i][1].y = ny - oy;
+        bool act = (i == g_kg_sel);
+        lv_obj_t *ln = lv_line_create(scr);
+        lv_obj_remove_flag(ln, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(ln, ox, oy);
+        lv_line_set_points(ln, g_kg_pts[i], 2);
+        lv_obj_set_style_line_width(ln, act ? 2 : 1, 0);
+        lv_obj_set_style_line_color(ln, lv_color_hex(act ? P->accent : P->line2), 0);
+        lv_obj_set_style_line_opa(ln, LV_OPA_COVER, 0);
+        lv_obj_set_style_line_rounded(ln, true, 0);
+    }
+    for (int i = 0; i < ring; i++) {
+        bool act = (i == g_kg_sel);
+        const KbDoc &nd = g_kb_docs[g_kg_nb[i]];
+        uint32_t dc = act ? P->accent : (nd.enabled ? P->mut : P->line2);
+        int sz = act ? 7 : 5;
+        box(scr, kRingX[i] - sz / 2, kRingY[i] - sz / 2, sz, sz, dc, sz / 2);
+    }
+    /* centre node drawn last so it covers the line ends */
+    box(scr, cx - 4, cy - 4, 8, 8, P->accentDark, 4);
+
+    if (nbn > 0) {
+        const KbDoc &nd = g_kb_docs[g_kg_nb[g_kg_sel]];
+        std::string cap = std::string(g_kg_dir[g_kg_sel] == '=' ? "↔ " : g_kg_dir[g_kg_sel] == '<' ? "← " : "→ ") + nd.title;
+        lv_obj_t *cl = label(scr, 108, 102, cap.c_str(), &font_cn_10, P->accent, 128, 13);
+        lv_obj_set_style_text_align(cl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(cl, LV_LABEL_LONG_MODE_DOTS);
+    } else {
+        lv_obj_t *cl = label(scr, 108, 62, "无链接", &font_cn_11, P->mut, 128, 14);
+        lv_obj_set_style_text_align(cl, LV_TEXT_ALIGN_CENTER, 0);
+    }
+    footer_hint(scr, nbn > 0 ? "` 返回 · ;. 选 · Enter 打开 · Tab 为中心" : "` 返回 · 去笔记里用 [[标题]] 建双链");
 }
 
 static void build_aicfg(lv_obj_t *scr) {
@@ -986,7 +1131,7 @@ static void build_about(lv_obj_t *scr) {
         "ESP32-S3FN8 · 8MB Flash · 512KB SRAM\n"
         "主页：,/ 选 · Enter 进 · N 新建 · S 设置\n"
         "任务：;. 上下 · Enter 详情 · Tab 视图 · E 改\n"
-        "知识：Enter 读 · E 改 · T 启停 · I 导入 · D 删\n"
+        "知识：Enter 读 · G 图谱 · E 改 · T 启停 · I 导\n"
         "AI：Enter 发送 · Ctrl+K 知识库开关\n"
         "` Esc/返回 · BS 返回 · D×2 删除任务";
     lv_obj_t *l = label(scr, 8, 23, lines, &font_cn_10, P->ink, 226, 94);
@@ -1020,6 +1165,7 @@ static void rebuild_ui() {
     case SC_KB_READ: build_kb_read(g_scr); break;
     case SC_KB_EDIT: build_kb_edit(g_scr); break;
     case SC_KB_IMP: build_kb_imp(g_scr); break;
+    case SC_KB_GRAPH: build_kb_graph(g_scr); break;
     default: build_list(g_scr); break;
     }
 }
@@ -1297,6 +1443,7 @@ static void commit_input() {
         g_kb_sel = 0;
         for (int i = 0; i < (int)g_kb_docs.size(); i++) if (g_kb_docs[i].path == rel) { g_kb_sel = i; break; }
         toast("已新建笔记");
+        g_kb_back = SC_KB;
         kb_open_edit(rel);
         return;
     }
@@ -1366,16 +1513,33 @@ static void kb_reload() {
 
 static void kb_open_list() {
     kb_reload();
+    g_kb_back = SC_KB;
     g_screen = SC_KB;
     rebuild_ui();
 }
 
 static void kb_open_read(const std::string &rel) {
     if (kb_file_size(rel) < 0) { toast("读取失败"); return; }
+    g_kb_back = (g_screen == SC_KB_GRAPH) ? SC_KB_GRAPH : SC_KB;
     g_kb_cur = rel;
     g_kb_page = 0;
     g_kb_pages = 1;
     g_screen = SC_KB_READ;
+    rebuild_ui();
+}
+
+/* Build the wikilink graph for the current vault and focus `focus_doc`. */
+static void kb_open_graph(int focus_doc) {
+    if (g_kb_docs.empty()) { toast("知识库为空"); return; }
+    if (focus_doc < 0) focus_doc = 0;
+    if (focus_doc >= (int)g_kb_docs.size()) focus_doc = (int)g_kb_docs.size() - 1;
+    int prev = g_screen;
+    g_kg_edges.clear();
+    g_kg_deg.clear();
+    kb_graph_build(g_kb_docs, &g_kg_edges, &g_kg_deg, nullptr);
+    kg_set_center(focus_doc, -1);
+    g_kg_back = (prev == SC_KB_READ) ? SC_KB_READ : SC_KB;
+    g_screen = SC_KB_GRAPH;
     rebuild_ui();
 }
 
@@ -1756,6 +1920,8 @@ static void app_handle_key(KeyEvent ev) {
             if (g_kb_sel < n) kb_open_read(g_kb_docs[g_kb_sel].path);
         } else if (cmd_key(ev, 'e')) {
             if (g_kb_sel < n) kb_open_edit(g_kb_docs[g_kb_sel].path);
+        } else if (cmd_key(ev, 'g')) {
+            if (g_kb_sel < n) kb_open_graph(g_kb_sel);
         } else if (cmd_key(ev, 't')) {
             if (g_kb_sel < n) {
                 bool en = !g_kb_docs[g_kb_sel].enabled;
@@ -1786,7 +1952,11 @@ static void app_handle_key(KeyEvent ev) {
         if (ev.sym == K_UP || ev.sym == K_LEFT) { if (g_kb_page > 0) { g_kb_page--; rebuild_ui(); } }
         else if (ev.sym == K_DOWN || ev.sym == K_RIGHT) { if (g_kb_page + 1 < g_kb_pages) { g_kb_page++; rebuild_ui(); } }
         else if (ev.sym == K_ENTER || cmd_key(ev, 'e')) kb_open_edit(g_kb_cur);
-        else if (cmd_key(ev, 't')) {
+        else if (cmd_key(ev, 'g')) {
+            int fi = 0;
+            for (int i = 0; i < (int)g_kb_docs.size(); i++) if (g_kb_docs[i].path == g_kb_cur) { fi = i; break; }
+            kb_open_graph(fi);
+        } else if (cmd_key(ev, 't')) {
             bool en = !kb_is_enabled(g_kb_cur);
             if (kb_set_enabled(g_kb_cur, en)) {
                 kb_reload();
@@ -1799,8 +1969,39 @@ static void app_handle_key(KeyEvent ev) {
                 rebuild_ui();
             }
         } else if (ev.sym == K_ESC || ev.sym == K_BS) {
-            kb_reload();
-            g_screen = SC_KB;
+            if (g_kb_back == SC_KB_GRAPH) {
+                g_screen = SC_KB_GRAPH;
+                rebuild_ui();
+            } else {
+                kb_reload();
+                g_screen = SC_KB;
+                rebuild_ui();
+            }
+        }
+        break;
+    }
+    case SC_KB_GRAPH: {
+        int nbn = (int)g_kg_nb.size();
+        if (ev.sym == K_UP || ev.sym == K_LEFT) {
+            if (g_kg_sel > 0) { g_kg_sel--; rebuild_ui(); }
+        } else if (ev.sym == K_DOWN || ev.sym == K_RIGHT) {
+            if (g_kg_sel < nbn - 1) { g_kg_sel++; rebuild_ui(); }
+        } else if (ev.sym == K_TAB) {
+            if (g_kg_sel < nbn) {
+                int old = g_kg_focus;
+                int nf = g_kg_nb[g_kg_sel];
+                kg_set_center(nf, old);
+                rebuild_ui();
+            }
+        } else if (ev.sym == K_ENTER) {
+            if (g_kg_sel < nbn) kb_open_read(g_kb_docs[g_kg_nb[g_kg_sel]].path);
+        } else if (ev.sym == K_ESC || ev.sym == K_BS) {
+            if (g_kg_back == SC_KB_READ) {
+                g_kb_back = SC_KB;      /* next Esc from the reader goes to the list */
+                g_screen = SC_KB_READ;
+            } else {
+                g_screen = SC_KB;
+            }
             rebuild_ui();
         }
         break;

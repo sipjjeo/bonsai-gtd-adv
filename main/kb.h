@@ -62,3 +62,14 @@ std::string md_plain(const std::string &content);
  * *used_titles receives the distinct titles of the matched notes. */
 std::string kb_build_context(const std::string &query, size_t maxBytes,
                              std::vector<std::string> *used_titles, bool *found);
+
+/* ---- Knowledge graph (Obsidian [[wikilinks]] / ![[embeds]]) ---- */
+struct KbEdge { int from = 0; int to = 0; };
+#define KB_MAX_EDGES 600
+/* Scan every note in `docs` for [[wikilinks]] / ![[embeds]], resolve each one to
+ * a doc index (by path, path without extension, file stem or title; trailing
+ * .md, |alias and #heading are ignored; self links and duplicates dropped,
+ * attachment embeds like ![[img.png]] skipped).  Writes the edges, the
+ * in+out degree per doc and the number of unresolved links.  Returns edges. */
+int kb_graph_build(const std::vector<KbDoc> &docs, std::vector<KbEdge> *edges,
+                   std::vector<int> *degree, int *unresolved = nullptr);

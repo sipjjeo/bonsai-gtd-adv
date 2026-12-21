@@ -853,3 +853,131 @@ std::string kb_build_context(const std::string &query, size_t maxBytes,
     if (out.size() > maxBytes) out = u8_cut_bytes(out, maxBytes);
     return out;
 }
+
+/* ------------------------------ knowledge graph ------------------------------ */
+
+/* Collect the raw contents of every [[...]] / ![[...]] occurrence in one note.
+ * Reads the file in small chunks so a 48 KB note never has to sit in RAM. */
+static void scan_note_links(const std::string &full, std::vector<std::string> &out) {
+    FILE *f = fopen(full.c_str(), "rb");
+    if (!f) return;
+    std::string acc;
+    acc.reserve(300);
+    char buf[512];
+    bool in = false;
+    size_t got;
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
+        acc.append(buf, got);
+        size_t i = 0;
+        for (;;) {
+            if (!in) {
+                size_t p = acc.find("[[", i);
+                if (p == std::string::npos) {
+                    /* keep a trailing '[' — its partner may be in the next chunk */
+                    if (!acc.empty()) acc.erase(0, acc.size() - 1);
+                    break;
+                }
+                i = p + 2;
+                in = true;
+            } else {
+                size_t p = acc.find("]]", i);
+                if (p == std::string::npos) {
+                    if (acc.size() - i > 160) { in = false; i = acc.size(); }
+                    else acc.erase(0, i);          /* keep the partial link for the next chunk */
+                    break;
+                }
+                if (p - i <= 160 && out.size() < 2000) out.push_back(acc.substr(i, p - i));
+                i = p + 2;
+                in = false;
+            }
+        }
+    }
+    fclose(f);
+}
+
+/* [[target|alias]] / [[target#heading]] / [[folder/target.md]] -> "target" form. */
+static std::string link_target_norm(const std::string &raw) {
+    std::string s = raw;
+    size_t bar = s.find('|');
+    if (bar != std::string::npos) s = s.substr(0, bar);
+    size_t hash = s.find('#');
+    if (hash != std::string::npos) s = s.substr(0, hash);
+    s = trim(s);
+    while (starts_with(s, "./")) s = s.substr(2);
+    while (!s.empty() && (s[0] == '/' || s[0] == '\\')) s.erase(0, 1);
+    s = replace_all(s, "\\", "/");
+    s = lower_ascii(s);
+    if (ends_with(s, ".markdown")) s = s.substr(0, s.size() - 9);
+    else if (ends_with(s, ".md")) s = s.substr(0, s.size() - 3);
+    return s;
+}
+
+static std::string strip_md_ext_lower(const std::string &p) {
+    std::string s = lower_ascii(p);
+    if (ends_with(s, ".markdown")) s = s.substr(0, s.size() - 9);
+    else if (ends_with(s, ".md")) s = s.substr(0, s.size() - 3);
+    else if (ends_with(s, ".txt")) s = s.substr(0, s.size() - 4);
+    return s;
+}
+
+int kb_graph_build(const std::vector<KbDoc> &docs, std::vector<KbEdge> *edges,
+                   std::vector<int> *degree, int *unresolved) {
+    if (edges) edges->clear();
+    if (degree) degree->assign(docs.size(), 0);
+    if (unresolved) *unresolved = 0;
+    int n = (int)docs.size();
+    if (n <= 0) return 0;
+
+    /* pre-computed lookup keys per doc (heap vectors: ~300 docs max) */
+    std::vector<std::string> pno(n), stem(n), titl(n);
+    for (int i = 0; i < n; i++) {
+        pno[i] = strip_md_ext_lower(docs[i].path);
+        size_t sl = pno[i].rfind('/');
+        std::string fn = sl == std::string::npos ? pno[i] : pno[i].substr(sl + 1);
+        stem[i] = fn;
+        titl[i] = trim(lower_ascii(docs[i].title));
+    }
+
+    static const char *kAtt[] = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf",
+                                 ".bmp", ".mp3", ".mp4", ".wav", ".m4a", ".canvas", ".zip"};
+    std::vector<KbEdge> out;
+    std::vector<std::string> raw;
+    int unres = 0;
+    for (int from = 0; from < n; from++) {
+        raw.clear();
+        scan_note_links(s_root + "/" + docs[from].path, raw);
+        for (auto &r : raw) {
+            std::string t = link_target_norm(r);
+            if (t.empty()) continue;
+            bool att = false;
+            for (size_t k = 0; k < sizeof(kAtt) / sizeof(kAtt[0]); k++)
+                if (ends_with(t, kAtt[k])) { att = true; break; }
+            if (att) continue;
+            int to = -1;
+            for (int j = 0; j < n && to < 0; j++) if (pno[j] == t) to = j;
+            if (to < 0 && t.find('/') == std::string::npos)
+                for (int j = 0; j < n && to < 0; j++) if (stem[j] == t) to = j;
+            if (to < 0)
+                for (int j = 0; j < n && to < 0; j++) if (!titl[j].empty() && titl[j] == t) to = j;
+            if (to < 0) {
+                std::string suf = "/" + t;
+                for (int j = 0; j < n && to < 0; j++) if (ends_with(pno[j], suf)) to = j;
+            }
+            if (to < 0) { unres++; continue; }
+            if (to == from) continue;
+            bool dup = false;
+            for (auto &e : out) if (e.from == from && e.to == to) { dup = true; break; }
+            if (dup) continue;
+            if ((int)out.size() >= KB_MAX_EDGES) break;
+            KbEdge e; e.from = from; e.to = to;
+            out.push_back(e);
+        }
+        if ((int)out.size() >= KB_MAX_EDGES) break;
+    }
+    if (degree) {
+        for (auto &e : out) { (*degree)[e.from]++; (*degree)[e.to]++; }
+    }
+    if (unresolved) *unresolved = unres;
+    if (edges) *edges = out;
+    return (int)out.size();
+}
