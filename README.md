@@ -28,6 +28,7 @@
 |---|---|---|---|
 | ⭐ `bonsai-gtd-cardputer-v11-full.bin` | 📟 **初代 Cardputer v1.0 / v1.1** | **合并镜像**（bootloader + 分区表 + app），3,742,144 B，懒人直刷 | `0x0` |
 | `bonsai-gtd-cardputer-v11-app.bin` | 📟 初代 Cardputer v1.0 / v1.1 | 只更新 app（保留现有 bootloader / 分区表），3,676,608 B | `0x10000` |
+| ⭐ `bonsai-gtd-adv-v1.1.0-full.bin` | 🎮 **Cardputer ADV** | **合并镜像**（bootloader + 分区表 + app），3,759,104 B，M5Burner / 懒人直刷 | `0x0` |
 | `bonsai-gtd-adv-v1.1.0-app.bin` | 🎮 **Cardputer ADV** | 只更新 app（v1.1.0 知识库版），3,693,568 B | `0x10000` |
 | `SHA256SUMS` | 全部 | 校验和，刷前对一眼保平安 🧾 | — |
 
@@ -44,7 +45,10 @@ esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 bonsai-gtd-cardputer-
 # 📟 初代 Cardputer v1.0 / v1.1 —— 或者只更 app（保留 bootloader / 分区表）
 esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x10000 bonsai-gtd-cardputer-v11-app.bin
 
-# 🎮 Cardputer ADV —— 只更 app（保留 bootloader / 分区表）
+# 🎮 Cardputer ADV —— 合并镜像 0x0 直刷（M5Burner 也是用这个）
+esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 bonsai-gtd-adv-v1.1.0-full.bin
+
+# 🎮 Cardputer ADV —— 或者只更 app（保留 bootloader / 分区表）
 esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x10000 bonsai-gtd-adv-v1.1.0-app.bin
 ```
 
