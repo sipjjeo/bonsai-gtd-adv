@@ -1,4 +1,41 @@
-# 🌳📟 Bonsai GTD for Cardputer ADV — v1.1.0 知识库版（待发布 / Unreleased）
+# 🌳📟 Bonsai GTD for Cardputer ADV / Cardputer v1.1 — v1.1.0 知识库版（2026-12-21 发布）
+
+## 📦 本版固件（双板齐发 🎁）
+
+| 文件 | 适合谁 | 说明 | 烧录地址 |
+|---|---|---|---|
+| ⭐ `bonsai-gtd-cardputer-v11-full.bin` | 📟 **初代 Cardputer v1.0 / v1.1** | **合并镜像**（bootloader + 分区表 + app），3,742,144 B | `0x0` |
+| `bonsai-gtd-cardputer-v11-app.bin` | 📟 初代 Cardputer v1.0 / v1.1 | 仅 app，3,676,608 B | `0x10000` |
+| `bonsai-gtd-adv-v1.1.0-app.bin` | 🎮 **Cardputer ADV** | 仅 app，3,693,568 B（沿用 v1.0.x 的 bootloader / 分区表） | `0x10000` |
+| `SHA256SUMS` | 全部 | SHA-256 校验和 | — |
+
+> 🧭 **别看错板子！** 两块板屏幕同款（ST7789V2 240×135）、电池同脚，唯独键盘不同：ADV 是 I2C 的 TCA8418（`kbd.c`），初代是 GPIO 扫矩阵（`kbd_matrix.c`）。刷错板子 = 按键全灭 😵。
+
+### 🔥 烧录速查
+
+```bash
+# 初代 Cardputer v1.0 / v1.1 —— 合并镜像 0x0 直刷（推荐）
+esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 bonsai-gtd-cardputer-v11-full.bin
+# 初代 Cardputer v1.0 / v1.1 —— 或只更 app
+esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x10000 bonsai-gtd-cardputer-v11-app.bin
+# Cardputer ADV —— 只更 app
+esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x10000 bonsai-gtd-adv-v1.1.0-app.bin
+```
+
+### 📟 v1.1.0 新增：初代 Cardputer v1.1 移植
+
+- ⌨️ **新键盘驱动 `main/kbd_matrix.c`**：照 M5Cardputer 官方库的 3×7 IO 矩阵扫描（OUT 8/9/11 → 74HC138，读回 IN 13/15/3/4/5/6/7 内上拉低有效；8 相 × 7 线 → 4×14 键位表），Shift / Fn 修饰键、按下/释放逻辑与 ADV 完全一致
+- 🔘 **无 Fn 直接键位原样保留**：`;` `,` `.` `/` 直接就是上/左/下/右，`` ` `` 返回，Backspace 返回，Enter 确认，不用 Fn 组合键
+- 🧩 **一份源码两块板**：CMake 变量 `KB_BOARD` 选择键盘驱动（默认 `adv` 编 `kbd.c`，`-DKB_BOARD=v11` 编 `kbd_matrix.c`），"关于"页顶栏显示 `V1.1`，ADV 构建不受影响
+- 🧪 **真机验证（2026-12-21）**：合并镜像经 COM3 刷入初代 Cardputer（ESP32-S3 8MB），`Hash of data verified`；启动日志 `Bonsai GTD (Cardputer v1.1) starting` → `ST7789V2 240x135 initialized` → `kbd: Cardputer v1.1 IO-matrix keyboard ready (OUT=8/9/11 IN=13/15/3/4/5/6/7)` → `selftest: heap_free=161120`
+
+SHA-256 校验：
+- `bonsai-gtd-cardputer-v11-full.bin` → `c97295a834efe7c28a4374a50464f93d034f0f1ddb8ad74b9ce24b117ed08b79`
+- `bonsai-gtd-cardputer-v11-app.bin` → `ca1a5c8dbc227063e6d76abc8018753894e55b9c48a21b3a1fbb0d774b9d6f63`
+- `bonsai-gtd-adv-v1.1.0-app.bin` → `53aff6aae59ec3b8e02d34be10d4d4a0a50d6940471190ce8b56902643f7176c`
+
+---
+
 
 > 📚 **盆景树长出一颗知识脑袋！** 这一版把 Obsidian 库整棵搬进 240×135 小屏：Wi-Fi 网页拖库、USB 串口喂库、设备上读/改/启停/删/新建，AI 问答先查笔记再开口，句末还得乖乖写「（来源：笔记标题）」。
 

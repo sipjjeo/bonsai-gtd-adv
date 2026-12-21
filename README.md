@@ -2,14 +2,14 @@
   <img src="docs/img/hero.png" alt="Bonsai GTD for M5Stack Cardputer ADV" width="100%">
 </div>
 
-# 🌳 Bonsai GTD · 📟 M5Stack Cardputer ADV
+# 🌳 Bonsai GTD · 📟 M5Stack Cardputer ADV / Cardputer v1.1
 
 > 🪴 **Palm OS 的 Bonsai 大纲树，住进了 240×135 的口袋里，还顺手背了个 Obsidian 知识库。**
 > ESP32-S3FN8 没有 PSRAM、只有 512KB SRAM？没关系 —— 中文拼音输入法、4 档字号字库、5 套主题 × 明暗、AI 流式对话、**Obsidian 知识库导入 + 设备端检索增强问答（RAG）**、JSON 掉电保存，全给它栽进去了，还留了约 **158KB** 空闲堆当私房钱 💰🌱
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-5F7F6C.svg"></a>
-  <img alt="Platform: M5Stack Cardputer ADV" src="https://img.shields.io/badge/Platform-Cardputer%20ADV-2C5C50.svg">
+  <img alt="Platform: M5Stack Cardputer ADV / v1.1" src="https://img.shields.io/badge/Platform-Cardputer%20ADV%20%7C%20v1.1-2C5C50.svg">
   <img alt="Chip: ESP32-S3FN8" src="https://img.shields.io/badge/Chip-ESP32--S3FN8%20%C2%B7%208MB%20Flash%20%C2%B7%20No%20PSRAM-0A8FA6.svg">
   <img alt="UI: LVGL 9.4 240x135" src="https://img.shields.io/badge/UI-LVGL%209.4%20%C2%B7%20240%C3%97135-2451E6.svg">
   <img alt="ESP-IDF: 5.4.2" src="https://img.shields.io/badge/ESP--IDF-5.4.2-E0468A.svg">
@@ -22,36 +22,44 @@
 
 ---
 
-## 📦 最新固件（GitHub Release）
+## 📦 最新固件（GitHub Release · v1.1.0 双板齐发 🎁）
 
-| 文件 | 干嘛用的 | 烧哪儿 |
-|---|---|---|
-| ⭐ `bonsai-gtd-adv-v1.0.0-full.bin` | **合并镜像**（bootloader + 分区表 + app），懒人直刷 | `0x0` |
-| `bonsai-gtd-adv-v1.0.0-app.bin` | 只更新 app（保留现有 bootloader / 分区表） | `0x10000` |
-| `bootloader.bin` / `partition-table.bin` | 拆开刷时用 | `0x0` / `0x8000` |
-| `flash_args.txt` | 拆开刷的地址参数（dio / 80MHz / 8MB） | — |
-| `SHA256SUMS` | 校验和，刷前对一眼保平安 🧾 | — |
-| `bonsai-gtd-adv-1.0.0-src.tar.gz` | 源码快照（tag `v1.0.0`，不含 LVGL 组件） | — |
+| 文件 | 适合谁 | 干嘛用的 | 烧哪儿 |
+|---|---|---|---|
+| ⭐ `bonsai-gtd-cardputer-v11-full.bin` | 📟 **初代 Cardputer v1.0 / v1.1** | **合并镜像**（bootloader + 分区表 + app），3,742,144 B，懒人直刷 | `0x0` |
+| `bonsai-gtd-cardputer-v11-app.bin` | 📟 初代 Cardputer v1.0 / v1.1 | 只更新 app（保留现有 bootloader / 分区表），3,676,608 B | `0x10000` |
+| `bonsai-gtd-adv-v1.1.0-app.bin` | 🎮 **Cardputer ADV** | 只更新 app（v1.1.0 知识库版），3,693,568 B | `0x10000` |
+| `SHA256SUMS` | 全部 | 校验和，刷前对一眼保平安 🧾 | — |
 
 下载地址：[Releases 最新版](https://github.com/sipjjeo/bonsai-gtd-adv/releases/latest) 🚀
+
+> 🧭 **别看错板子！** 初代 Cardputer 和 ADV 屏幕同款（ST7789V2 240×135）、电池同脚（GPIO10），唯独**键盘不一样**：ADV 走 I2C 的 TCA8418，初代是 3×7 GPIO 扫描矩阵（74HC138，OUT 8/9/11 → IN 13/15/3/4/5/6/7）。刷错板子 = 按键全灭 😵，选文件前先摸摸机身丝印。
 
 ### 🔥 一键烧录（推荐）
 
 ```bash
-esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 bonsai-gtd-adv-v1.0.0-full.bin
+# 📟 初代 Cardputer v1.0 / v1.1 —— 合并镜像 0x0 直刷（推荐）
+esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 bonsai-gtd-cardputer-v11-full.bin
+
+# 📟 初代 Cardputer v1.0 / v1.1 —— 或者只更 app（保留 bootloader / 分区表）
+esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x10000 bonsai-gtd-cardputer-v11-app.bin
+
+# 🎮 Cardputer ADV —— 只更 app（保留 bootloader / 分区表）
+esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x10000 bonsai-gtd-adv-v1.1.0-app.bin
 ```
 
 Windows 举例：`-p COM8`；Linux 举例：`/dev/ttyACM0`。刷完按一下机身 RST（或用 esptool 的 `--after hard_reset`），屏幕亮起 **主页三卡片 Hub（○ 任务 / ■ 知识 / ● AI）**，任务卡片里已经躺好 9 条装修主题的演示数据 🏠✨
 
 > 💡 想回到出厂状态？先 `esptool --chip esp32s3 -p <PORT> erase_flash`，再刷 `full.bin`，首次启动会自动重新种下演示数据。
 > 如果 App 正在运行导致进不了下载模式：按住 **BtnG0 + BtnRST** 再松开 BtnRST。
+> 📟 **初代 Cardputer v1.1 特有**：键位和 ADV 完全一致 —— `;` `,` `.` `/` 直接就是上/左/下/右，`` ` `` 返回，Backspace 返回，Enter 确认，不需要 Fn 组合键；"关于"页顶栏会显示 `V1.1`。
 
 ### 🧩 拆分烧录
 
 ```bash
 esptool --chip esp32s3 -p <PORT> -b 460800 write_flash \
   --flash_mode dio --flash_freq 80m --flash_size 8MB \
-  0x0 bootloader.bin 0x8000 partition-table.bin 0x10000 bonsai-gtd-adv-v1.0.0-app.bin
+  0x0 bootloader.bin 0x8000 partition-table.bin 0x10000 bonsai-gtd-cardputer-v11-app.bin
 ```
 
 ---
